@@ -2,31 +2,42 @@ name: Latest official Kora main
 
 on:
   schedule:
-    # Best effort: avoid minute zero; GitHub may still delay or drop runs.
-    - cron: '2-59/5 * * * *'
+    # Read-only validation check every 6 hours; never auto-deploys live operators.
+    - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
+      deploy_bunny:
+        description: Deploy the verified upstream Kora image to Bunny and publish the pin to main
+        required: false
+        type: boolean
+        default: false
       enable_metadata:
         description: Enable launch metadata using the already verified image pin
         required: false
         type: boolean
         default: false
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: latest-official-kora-main
   cancel-in-progress: false
 
 jobs:
-  refresh:
+  check:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      maintenance_sha: ${{ steps.pin.outputs.maintenance_sha }}
+      candidate_image: ${{ steps.pin.outputs.candidate_image }}
+      candidate_commit: ${{ steps.pin.outputs.candidate_commit }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: operator-maintenance
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
@@ -50,17 +61,73 @@ jobs:
         run: python3 scripts/check-operator-preset.py
       - name: Validate the official main image and canonical signer/config files
         run: node scripts/verify-stock-kora.mjs
-      - name: Save the validated main snapshot
+      - name: Record validated candidate outputs and summary
+        id: pin
         run: |
-          if ! git diff --quiet -- examples/operator; then
-            git config user.name 'bropump'
-            git config user.email '203769166+bropump@users.noreply.github.com'
-            git add examples/operator
-            git commit -m 'Track latest buildable official Kora main'
-            git push origin HEAD:operator-maintenance
-          fi
+          node -e '
+            const fs = require("node:fs");
+            const {execFileSync} = require("node:child_process");
+            const maintenanceSha = execFileSync("git", ["rev-parse", "HEAD"], {encoding: "utf8"}).trim();
+            const published = JSON.parse(execFileSync("git", ["show", "FETCH_HEAD:examples/operator/kora-release.json"], {encoding: "utf8"}));
+            const candidate = JSON.parse(fs.readFileSync("examples/operator/kora-release.json", "utf8"));
+            if (!/^[a-f0-9]{40}$/.test(maintenanceSha) || !/^ghcr\.io\/solana-foundation\/kora@sha256:[a-f0-9]{64}$/.test(candidate.image) || !/^[a-f0-9]{40}$/.test(candidate.upstream_commit)) {
+              throw new Error("Invalid validated candidate metadata");
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `maintenance_sha=${maintenanceSha}\ncandidate_image=${candidate.image}\ncandidate_commit=${candidate.upstream_commit}\n`);
+            const changed = published.image !== candidate.image;
+            const lines = [
+              "### Kora upstream main check (read-only)",
+              `- Maintenance SHA: \`${maintenanceSha}\``,
+              `- Published pin: \`${published.upstream_commit}\` (\`${published.image}\`)`,
+              `- Validated candidate: \`${candidate.upstream_commit}\` (\`${candidate.image}\`)`,
+              `- Update available: **${changed ? "yes (manual workflow_dispatch with deploy_bunny=true required)" : "no"}**`,
+            ];
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+
+  rollout:
+    needs: check
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy_bunny == true && github.ref == 'refs/heads/main' }}
+    environment: production-bunny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ needs.check.outputs.maintenance_sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Read the current public config templates
+        run: |
+          git fetch origin main --depth=1
+          git show FETCH_HEAD:examples/operator/kora.toml > examples/operator/kora.toml
+          git show FETCH_HEAD:examples/operator/signers.toml > examples/operator/signers.toml
+          git show FETCH_HEAD:examples/operator/kora-release.json > examples/operator/kora-release.json
+      - name: Resolve the latest successfully published upstream main image
+        if: ${{ !inputs.enable_metadata }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/resolve-kora-main.mjs --update-lock
+      - name: Verify approved candidate image did not move during approval
+        env:
+          APPROVED_IMAGE: ${{ needs.check.outputs.candidate_image }}
+          APPROVED_COMMIT: ${{ needs.check.outputs.candidate_commit }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const current = JSON.parse(fs.readFileSync("examples/operator/kora-release.json", "utf8"));
+            if (current.image !== process.env.APPROVED_IMAGE || current.upstream_commit !== process.env.APPROVED_COMMIT) {
+              throw new Error("Upstream Kora image moved between check and rollout approval; re-run check before deploying");
+            }
+          '
+      - name: Check the canonical NEIRO configuration
+        run: python3 scripts/check-operator-preset.py
+      - name: Validate the official main image and canonical signer/config files
+        run: node scripts/verify-stock-kora.mjs
       - name: Update our Bunny operator to the validated main image
-        if: ${{ vars.BUNNY_KORA_APP_ID != '' }}
         env:
           BUNNY_KORA_APP_ID: ${{ vars.BUNNY_KORA_APP_ID }}
           BUNNY_KORA_CONTAINER_NAME: ${{ vars.BUNNY_KORA_CONTAINER_NAME }}
@@ -72,6 +139,14 @@ jobs:
           else
             node scripts/update-bunny-kora.mjs
           fi
+      - name: Save the validated main snapshot
+        run: |
+          if ! git diff --quiet -- examples/operator; then
+            git config user.name 'bropump'
+            git config user.email '203769166+bropump@users.noreply.github.com'
+            git add examples/operator
+            git commit -m 'Track latest buildable official Kora main'
+            git push origin HEAD:refs/heads/operator-maintenance
+          fi
       - name: Publish the verified image pin to public documentation
-        if: ${{ vars.BUNNY_KORA_APP_ID != '' }}
         run: node scripts/publish-kora-pin.mjs
