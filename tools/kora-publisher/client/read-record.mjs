@@ -41,11 +41,12 @@ export function recordAddress(operator) {
     keybytes(operator),Buffer.from(SEED),keybytes(PROGRAM)
   ])).digest());
 }
-// Obtain this context independently from trusted finalized chain data on
-// expectedGenesis: current UNIX seconds plus the signed slot's block hash/time.
-// Never use operator-provided timestamps or treat a missing block as unexpired.
-// Legacy persistent records are not accepted by renewal-network discovery.
-export function readRecord(record,account,expectedGenesis,trustedChainContext) {
+// Authenticates an operator-signed SPL Record listing bound to exact terms,
+// derived record address and expected network. No 48-hour block-anchor TTL is
+// required: live availability, SOL capacity and fee terms are verified directly
+// against Solana RPC and stock Kora (getConfig / getPayerSigner / quote).
+// Accepts publish-once persistent v6 listings and existing signed v5 listings.
+export function readRecord(record,account,expectedGenesis) {
   assert.ok(account && account.owner===PROGRAM && account.executable===false,'owner/account');
   assert.equal(account.data?.[1],'base64','encoding');
   const data=Buffer.from(account.data[0],'base64');
@@ -60,20 +61,15 @@ export function readRecord(record,account,expectedGenesis,trustedChainContext) {
   const bytes=data.subarray(43,end),sig=data.subarray(end,end+64);
   assert.ok(verifyAttestation(authority,attestationMessage(record,expectedGenesis,bytes),sig),'invalid operator attestation');
   const body=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
-  assert.equal(body.v,5,'signed schema; anchored v5 required');
-  assert.deepEqual(Object.keys(body).sort(),['anchor_blockhash','anchor_slot','genesis','mint','operator','oracle','payment','price','url','v'],'signed fields');
-  assert.ok(Number.isSafeInteger(body.anchor_slot) && body.anchor_slot>=0,'anchor_slot integer');
-  keybytes(body.anchor_blockhash);
-  assert.ok(trustedChainContext && typeof trustedChainContext==='object','trusted finalized chain context required');
-  const {nowUnixSeconds,anchorSlot,anchorBlockhash,anchorBlockTime}=trustedChainContext;
-  for(const [field,value] of Object.entries({nowUnixSeconds,anchorSlot,anchorBlockTime})) {
-    assert.ok(Number.isSafeInteger(value) && value>=0,`trusted ${field} integer required`);
+  assert.ok(body.v===6 || body.v===5,'signed schema; v5 or v6 required');
+  const expectedKeys=body.v===6
+    ? ['genesis','mint','operator','oracle','payment','price','url','v']
+    : ['anchor_blockhash','anchor_slot','genesis','mint','operator','oracle','payment','price','url','v'];
+  assert.deepEqual(Object.keys(body).sort(),expectedKeys,'signed fields');
+  if(body.v===5) {
+    assert.ok(Number.isSafeInteger(body.anchor_slot) && body.anchor_slot>=0,'anchor_slot integer');
+    keybytes(body.anchor_blockhash);
   }
-  keybytes(anchorBlockhash);
-  assert.equal(body.anchor_slot,anchorSlot,'anchor slot mismatch');
-  assert.equal(body.anchor_blockhash,anchorBlockhash,'anchor blockhash mismatch');
-  assert.ok(anchorBlockTime<=nowUnixSeconds,'anchor block time in future');
-  assert.ok(nowUnixSeconds-anchorBlockTime<172800,'listing expired');
   assert.equal(body.operator,authority,'operator authority');
   assert.equal(body.mint,MINT,'mint');
   assert.equal(body.genesis,expectedGenesis,'network');

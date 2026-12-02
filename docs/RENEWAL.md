@@ -1,16 +1,12 @@
-# Run and maintain your listing
+# Publish, update and close your listing
 
-For installation, use the [operator procedure in AGENTS.md](../AGENTS.md). The recommended setup is **one supervised `renew --watch` process per operator signer**. It creates the listing on its first run, then checks hourly. Unchanged terms renew after 24 chain hours; clients reject them after 48 hours. The host clock only schedules checks.
+For installation, use the [operator procedure in AGENTS.md](../AGENTS.md). **Periodic 24-hour renewal and 48-hour expiry are no longer required.** Operators run **only stock Kora** as a long-running service, and run `node runner.ts publish` **once** (and again only if your URL, payment address or fee terms change). Clients verify live availability, SOL capacity and terms directly against Solana RPC and stock Kora (`getConfig`, `getPayerSigner`, `estimateTransactionFee`).
 
-## Keep the worker running
+## Running one-shot publish and monitoring Kora
 
-Use the host's existing service manager: systemd on Linux, launchd on macOS, or the platform's container service. Configure it to run the exact `renew --watch` command from AGENTS.md with absolute paths, the private signer environment, persistent state, and startup after reboot. On Bunny, use one private worker with a persistent volume; do not add a renewal worker to every regional Kora replica.
+Keep your Kora process supervised by the host's service manager (systemd on Linux, launchd on macOS, or your container platform). You do **not** need a second 24/7 renewal worker alongside Kora.
 
-A terminal session alone does not provide that supervision. Your setup agent should install the service and leave the exact status, log, restart and stop commands for your host. There is no second daily job: `--watch` handles the checks.
-
-Keep the state directory owned by the service user, private (0700 on Unix) and on durable storage. The runner creates a missing directory. Preserve it across restarts and updates; do not use an ephemeral container directory. On Windows, directory fsync is unavailable through Node, so sudden-power-loss durability is not claimed; durable Unix storage is recommended for unattended production use.
-
-If you already use a native hourly job, it may invoke `renew` without `--watch` instead. Use one scheduling method, not both.
+Keep the publisher's private state directory (`0700` on Unix) across manual updates/closures so any interrupted submission can be reconciled cleanly without duplicate signing.
 
 ## Check that it is working
 

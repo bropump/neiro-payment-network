@@ -1,6 +1,6 @@
 # Node.js operator listing script
 
-Publish your Kora operator's URL and signed fee terms onchain, then keep the listing renewed automatically.
+Publish your Kora operator's URL and signed fee terms onchain once. No 24-hour renewal daemon is required—clients verify live availability, SOL capacity and fee terms directly against stock Kora and Solana RPC.
 
 **[Agent operator setup](../../../AGENTS.md)** · **[Installation details](../../../docs/OPERATOR-SETUP.md)**
 
@@ -12,13 +12,12 @@ Run `node runner.ts COMMAND` with the relevant options:
 |---|---|
 | `protect --operator PUBLIC_KEY --config /PRIVATE/kora.toml` | Adds the derived listing to the existing deny list, with a backup. Does not restart Kora or sign. |
 | `address --operator PUBLIC_KEY` | Prints the derived listing address without changing anything. |
-| `renew --watch` | Creates/updates the listing and checks hourly for renewal. Recommended service command. |
+| `publish` | Creates or updates the persistent signed `v6` listing once after verifying live Kora `getConfig` + `getPayerSigner`. |
 | `check` | Checks live config and chain state without loading a signer or submitting. |
-| `publish` or `renew` without `--watch` | Performs one create/update/renewal check. |
-| `discover` | Scans and verifies onchain listings through your RPC. Does not select quotes. |
-| `close` | Closes the listing and returns its rent to the operator. Stop the worker first. |
+| `discover` | Scans and verifies onchain listings offline through your RPC (`getGenesisHash` + `getProgramAccounts`). |
+| `close` | Closes the listing and returns its rent to the operator. |
 
-`renew` and `publish` take the operator, URL, config, signer-config and state-directory options shown in the setup guide. `check` needs operator, URL, config and the same state directory, but no signer configuration or credentials. It takes the local lock and can reconcile/archive a previously finalized receipt; it does not sign or write to the chain. Stop the worker before a manual check.
+`publish` (`renew` is kept as a one-shot alias) takes the operator, URL, config, signer-config and state-directory options shown in the setup guide. `check` needs operator, URL, config and the same state directory, but no signer configuration or credentials. It takes the local lock and can reconcile/archive a previously finalized receipt; it does not sign or write to the chain.
 
 `close` needs operator, signer config and the same state directory; it can work while Kora is offline. `--signer-name` selects a local entry, not the endpoint's pool response; see [signer compatibility](../../../docs/SIGNING.md#listing-runner-compatibility). Use `SOLANA_RPC_URL` for chain RPC and the existing private Kora signer environment for signing commands.
 

@@ -13,7 +13,7 @@ const genesis='11111111111111111111111111111111';
 function fixture(t){
  const pair=generateKeyPairSync('ed25519'),operator=keystring(pair.publicKey.export({format:'der',type:'spki'}).subarray(-32));
  const record=recordAddress(operator),stateDir=fs.mkdtempSync(path.join(os.tmpdir(),'neiro-review-'));t.after(()=>fs.rmSync(stateDir,{recursive:true,force:true}));
- const terms={v:5,operator,payment:operator,url:'https://example.com/',mint:MINT,genesis,oracle:'Jupiter',price:{type:'free'}};
+ const terms={v:6,operator,payment:operator,url:'https://example.com/',mint:MINT,genesis,oracle:'Jupiter',price:{type:'free'}};
  const f={operator,record,stateDir,terms,account:null,slot:100,clock:1000,anchorTime:1000,loads:0,signs:[],sends:[],statuses:[],fee:5000,rent:4373880,anchorTimes:new Map([[100,1000]])};
  f.loadSigner=async()=>{f.loads++;return {address:operator,signMessages:async messages=>messages.map(({content})=>{f.signs.push(Buffer.from(content));return {[operator]:new Uint8Array(sign(null,content,pair.privateKey))};})};};
  f.rpc=async(method,params)=>{
@@ -54,7 +54,7 @@ test('wire create/init/write has correct seeded account, authority and exact sig
  assert.equal(create.program,genesis);assert.equal(create.data.readUInt32LE(),3);assert.equal(keystring(create.data.subarray(4,36)),f.operator);assert.equal(Number(create.data.readBigUInt64LE(36)),SEED.length);assert.equal(create.data.subarray(44,44+SEED.length).toString(),SEED);
  const offset=44+SEED.length;assert.equal(create.data.readBigUInt64LE(offset),BigInt(f.rent));assert.equal(create.data.readBigUInt64LE(offset+8),733n);assert.equal(keystring(create.data.subarray(offset+16)),PROGRAM);assert.deepEqual(create.keys.slice(0,2),[f.operator,f.record]);
  assert.equal(init.program,PROGRAM);assert.deepEqual([...init.data],[0]);assert.equal(write.program,PROGRAM);assert.equal(write.data[0],1);assert.equal(write.data.readBigUInt64LE(1),0n);assert.equal(write.data.readUInt32LE(9),700);assert.equal(write.data.length,713);assert.deepEqual(write.keys,[f.record,f.operator]);
- assert.equal(readRecord(f.record,f.account,genesis,{nowUnixSeconds:f.clock,anchorSlot:100,anchorBlockhash:genesis,anchorBlockTime:1000}).v,5);
+ assert.equal(readRecord(f.record,f.account,genesis).v,6);
  assert(!fs.existsSync(path.join(f.stateDir,'pending.json')));assert.equal(JSON.parse(fs.readFileSync(path.join(f.stateDir,'finalized.json'))).slot,100);
  const signs=f.signs.length;assert.equal((await f.run()).status,'unchanged');assert.equal(f.signs.length,signs);assert.equal(f.sends.length,1);
 });
@@ -71,8 +71,8 @@ test('ambiguous send keeps pending receipt and blocks signer access on restart',
 test('finalized watermark rejects stale record reads before signer access',async t=>{
  const f=fixture(t);await f.run();f.slot=99;const loads=f.loads;await assert.rejects(f.run(),/stale account/);assert.equal(f.loads,loads);
 });
-test('caps, stale anchor and signer mismatch cannot broadcast',async t=>{
- for(const scenario of ['fee','rent','clock','identity']){const f=fixture(t);if(scenario==='fee')f.fee=10001;if(scenario==='rent')f.rent=7000001;if(scenario==='clock')f.clock=1061;if(scenario==='identity')f.loadSigner=async()=>({address:genesis,signMessages(){throw Error('must not sign');}});await assert.rejects(f.run());assert.equal(f.sends.length,0);assert.equal(f.signs.length,0);assert(!fs.existsSync(path.join(f.stateDir,'pending.json')));}
+test('caps and signer mismatch cannot broadcast',async t=>{
+ for(const scenario of ['fee','rent','identity']){const f=fixture(t);if(scenario==='fee')f.fee=10001;if(scenario==='rent')f.rent=7000001;if(scenario==='identity')f.loadSigner=async()=>({address:genesis,signMessages(){throw Error('must not sign');}});await assert.rejects(f.run());assert.equal(f.sends.length,0);assert.equal(f.signs.length,0);assert(!fs.existsSync(path.join(f.stateDir,'pending.json')));}
 });
 test('directory lock excludes overlap and never evicts old orphan automatically',t=>{
  const f=fixture(t),release=lockState(f.stateDir);assert.throws(()=>lockState(f.stateDir));fs.utimesSync(path.join(f.stateDir,'runner.lock'),new Date(0),new Date(0));assert.throws(()=>lockState(f.stateDir));release();lockState(f.stateDir)();
@@ -80,10 +80,10 @@ test('directory lock excludes overlap and never evicts old orphan automatically'
 test('foreign receipt identity fails closed',async t=>{
  const f=fixture(t);fs.writeFileSync(path.join(f.stateDir,'pending.json'),JSON.stringify({record:genesis,genesis,signature:'1'.repeat(64)}));await assert.rejects(reconcile(f.rpc,f.stateDir,f.record,genesis),/identity/);assert.equal(f.loads,0);
 });
-test('daily boundary uses chain time and changed terms update immediately',async t=>{
- const f=fixture(t);await f.run();f.slot=101;f.clock=f.anchorTime=1000+86399;assert.equal((await f.run()).status,'unchanged');assert.equal(f.sends.length,1);
- f.clock=f.anchorTime=1000+86400;assert.equal((await f.run()).status,'finalized');assert.equal(f.sends.length,2);f.anchorTimes.set(101,f.anchorTime);
- assert.equal((await f.run()).status,'unchanged');f.terms={...f.terms,url:'https://changed.example/'};assert.equal((await f.run()).status,'finalized');assert.equal(f.sends.length,3);
+test('unchanged v6 listings stay permanent without daily renewal and changed terms update immediately',async t=>{
+ const f=fixture(t);await f.run();f.slot=101;f.clock=1000+500000;assert.equal((await f.run()).status,'unchanged');assert.equal(f.sends.length,1);
+ f.terms={...f.terms,url:'https://changed.example/'};assert.equal((await f.run()).status,'finalized');assert.equal(f.sends.length,2);
+ assert.equal((await f.run()).status,'unchanged');assert.equal(f.sends.length,2);
 });
 test('restart after send finalized but reconciliation timeout does not duplicate signing',async t=>{
  const f=fixture(t);f.statuses=[{slot:100,err:null,confirmationStatus:'finalized'},null];await assert.rejects(f.run(),/PENDING_STILL_VALID/);assert(fs.existsSync(path.join(f.stateDir,'pending.json')));const signs=f.signs.length;
@@ -100,7 +100,7 @@ test('configuration guard rejects malformed strings in place of required account
  }
  assert.throws(()=>termsFromConfig(toml,f.operator,f.terms.url,genesis,{...live,fee_payers:f.operator},payer));
 });
-test('discovery refreshes chain Clock after candidate anchor lookup',async t=>{
+test('discovery authenticates records offline without getBlock or Clock RPC calls',async t=>{
  const {main}=await import('./runner.ts');const f=fixture(t);await f.run();const calls=[];
  const previousFetch=globalThis.fetch,previousLog=console.log;globalThis.fetch=async (_url,options)=>{
   const req=JSON.parse(options.body);calls.push(req);
@@ -108,7 +108,7 @@ test('discovery refreshes chain Clock after candidate anchor lookup',async t=>{
   return new Response(JSON.stringify({jsonrpc:'2.0',id:req.id,result}),{status:200,headers:{'content-type':'application/json'}});
  };console.log=()=>{};
  try{await main(['discover','--genesis',genesis],{SOLANA_RPC_URL:'http://127.0.0.1:19999'});}finally{globalThis.fetch=previousFetch;console.log=previousLog;}
- const anchorIndex=calls.findIndex(x=>x.method==='getBlock');const clockIndex=calls.findIndex(x=>x.method==='getAccountInfo');assert(anchorIndex>=0&&clockIndex>anchorIndex,'Clock must be fetched after anchor');assert.equal(calls[clockIndex].params[1].minContextSlot,100);
+ assert.deepEqual(calls.map(x=>x.method),['getGenesisHash','getProgramAccounts']);
 });
 
 test('expired unobserved attempt is archived and renewal succeeds with a fresh signature',async t=>{

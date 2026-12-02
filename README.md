@@ -64,7 +64,7 @@ The [operator release manifest](examples/operator/kora-release.json) identifies 
 2. **Choose a dedicated operator wallet.** Ask your agent to create one, or connect your chosen local or remote signer. Keep its recovery access. This is the wallet that spends SOL and receives NEIRO; keep keys out of chat.
 3. **Choose your price.** Tell your agent “charge cost plus 20%”, choose a fixed NEIRO payment, or sponsor for free. A 20% markup turns a calculated cost worth 10 NEIRO into a 12 NEIRO quote; it is not 20% of the customer’s transfer.
 4. **Set a budget and connect the services.** Specify your SOL funding and hosting budget. Your agent guides you through Solana RPC access (reading/sending transactions), a Jupiter API key (pricing), and an HTTPS address (where clients connect). Let it reuse existing accounts and store credentials privately. Fund only the verified operator address; the operator needs a NEIRO receiving account, not an initial NEIRO deposit.
-5. **Give your agent the setup brief below.** It installs current official Kora and the listing runner, protects and publishes your listing, and tests a payment within your limits. Ask it to show the result and how to stop, restart and monitor the service. A separate test customer needs NEIRO for a paid test.
+5. **Give your agent the setup brief below.** It installs current official Kora, protects and publishes your listing once (no 24/7 renewal daemon required), and tests a payment within your limits. Ask it to show the result and how to stop, restart and monitor Kora. A separate test customer needs NEIRO for a paid test.
 
 **Need a free RPC connection to Solana? Choose with your agent:**
 
@@ -87,7 +87,7 @@ Existing RPC, Jupiter account and HTTPS address: [what I already have / none]
 Walk me through missing decisions one at a time. Explain what each is for.
 Handle installation and configuration, keeping keys and credentials private.
 Ask before spending beyond my agreed limits. Show evidence of a protected
-listing, published terms, a confirmed payment and running renewal/monitoring.
+listing, published terms, a confirmed payment and Kora monitoring.
 Tell me exactly what is still incomplete.
 ```
 

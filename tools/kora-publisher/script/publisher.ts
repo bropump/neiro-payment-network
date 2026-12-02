@@ -20,9 +20,8 @@ import type {MessagePartialSigner} from '@solana/signers';
 export type JsonObject = Record<string, unknown>;
 export type Rpc = (method: string, params?: readonly unknown[] | JsonObject) => Promise<unknown>;
 export interface RpcAccount {owner: string; executable: boolean; data: [string, string]; lamports: unknown}
-export interface Anchor {slot: number; hash: string; time: number}
-export interface Terms {v: 5; operator: string; payment: string; url: string; mint: string; genesis: string; oracle: string; price: unknown}
-export type Action = 'renew' | 'publish' | 'close' | 'check';
+export interface Terms {v: 6; operator: string; payment: string; url: string; mint: string; genesis: string; oracle: string; price: unknown}
+export type Action = 'publish' | 'renew' | 'close' | 'check';
 interface PublishOptions {
   rpc: Rpc; operator: string; genesis?: string; terms?: Terms; stateDir: string; action?: Action;
   loadSigner: () => Promise<MessagePartialSigner>;
@@ -51,7 +50,7 @@ function firstStatus(value: unknown): JsonObject | null {
   const s=jsonObject(response.value[0]);assert(s.err===null||(s.err!==null&&(typeof s.err==='object'||typeof s.err==='string')),'invalid transaction error');return s;
 }
 export const GENESIS='5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
-export const SPACE=733, RENEW_AFTER=86400;
+export const SPACE=733;
 const finalized={commitment:'finalized'}, system=SYSTEM_PROGRAM_ADDRESS;
 const integer=(n: unknown): n is number=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0;
 const includes=(xs: unknown,value: unknown)=>Array.isArray(xs)&&xs.includes(value);
@@ -80,22 +79,6 @@ export function rpcClient(url: string): Rpc {
     } catch(error){if(error instanceof RecoveryError)throw error;throw new RecoveryError(`RPC_${method}_TRANSPORT_OR_RESPONSE`);}
   };
 }
-export async function anchorAt(rpc: Rpc,slot: unknown): Promise<Anchor> {
-  assert(integer(slot),'invalid anchor slot');
-  const b=jsonObject(await rpc('getBlock',[slot,{...finalized,transactionDetails:'none',rewards:false,maxSupportedTransactionVersion:0}]));
-  assert(integer(b.blockTime),'missing block time');assert(typeof b.blockhash==='string','blockhash required');keybytes(b.blockhash);
-  return {slot,hash:b.blockhash,time:b.blockTime};
-}
-export async function chainTime(rpc: Rpc,minSlot: number) {
-  const r=accountResult(await rpc('getAccountInfo',['SysvarC1ock11111111111111111111111111111111',{...finalized,encoding:'base64',minContextSlot:minSlot}]));
-  assert(integer(r?.context?.slot)&&r.context.slot>=minSlot,'stale Clock context');
-  const a=r.value;
-  assert(a?.owner==='Sysvar1111111111111111111111111111111111111'&&a.executable===false&&a.data?.[1]==='base64','invalid Clock');
-  const b=Buffer.from(a.data[0],'base64');assert.equal(b.length,40,'Clock length');
-  const slot=b.readBigUInt64LE(),time=b.readBigInt64LE(32);
-  assert(slot>=BigInt(minSlot)&&slot<=BigInt(r.context.slot),'inconsistent Clock slot');
-  assert(time>=0n&&time<=BigInt(Number.MAX_SAFE_INTEGER),'invalid Clock timestamp');return Number(time);
-}
 export function termsFromConfig(text: string,operator: string,url: string,genesis: string,liveValue: unknown,payerValue: unknown): Terms {
   const live=jsonObject(liveValue),payer=jsonObject(payerValue);
   const cfg=jsonObject(parse(text)),v=jsonObject(cfg.validation);
@@ -117,14 +100,14 @@ export function termsFromConfig(text: string,operator: string,url: string,genesi
   assert(typeof v.price_source==='string'&&['Jupiter','Mock','CoinGecko'].includes(v.price_source),'unknown price source');
   assert.equal(payer?.signer_address,operator,'live signer mismatch');
   assert.equal(payer?.payment_address,payment,'live payment mismatch');
-  return {v:5,operator,payment,url:u.href,mint:MINT,genesis,oracle:v.price_source,price:v.price};
+  return {v:6,operator,payment,url:u.href,mint:MINT,genesis,oracle:v.price_source,price:v.price};
 }
 function accountBytes(a: RpcAccount,operator: string) {
   assert(a?.owner===PROGRAM&&a.executable===false&&a.data?.[1]==='base64','invalid record owner');
   const b=Buffer.from(a.data[0],'base64');assert.equal(b.length,SPACE,'record size');
   assert.equal(b[0],1,'record version');assert.equal(keystring(b.subarray(1,33)),operator,'record authority');return b;
 }
-export async function unchanged(rpc: Rpc,a: RpcAccount,record: string,operator: string,genesis: string,wanted: Terms,now: Anchor,clock: number) {
+export function unchanged(a: RpcAccount,record: string,operator: string,genesis: string,wanted: Terms): boolean {
   const b=accountBytes(a,operator);
   const magic=b.subarray(33,41).toString();
   if(['NKORAF01','NKORAL02'].includes(magic))return false;
@@ -135,14 +118,10 @@ export async function unchanged(rpc: Rpc,a: RpcAccount,record: string,operator: 
   }
   const n=b.readUInt16LE(41);assert(n>0&&43+n+64<=b.length,'bad record length');
   const body=jsonObject(jsonParse(new TextDecoder('utf-8',{fatal:true}).decode(b.subarray(43,43+n))));
-  if(typeof body.v==='number'&&Number.isInteger(body.v)&&body.v>=1&&body.v<=4)return false;
-  assert.equal(body.v,5,'unsupported listing');assert(integer(body.anchor_slot)&&body.anchor_slot<=now.slot,'future anchor');
-  const anchor=body.anchor_slot===now.slot?now:await anchorAt(rpc,body.anchor_slot);
-  assert(anchor.time<=clock,'future anchor time');
-  // Authenticate even an expired old record before deciding whether to replace it.
-  const old=readRecord(record,a,genesis,{nowUnixSeconds:anchor.time,anchorSlot:anchor.slot,anchorBlockhash:anchor.hash,anchorBlockTime:anchor.time});
-  delete old.anchor_slot;delete old.anchor_blockhash;
-  return JSON.stringify(canonical(old))===JSON.stringify(canonical(wanted))&&clock-anchor.time<RENEW_AFTER;
+  if(typeof body.v==='number'&&Number.isInteger(body.v)&&body.v>=1&&body.v<=5)return false;
+  assert.equal(body.v,6,'unsupported listing');
+  const old=readRecord(record,a,genesis);
+  return JSON.stringify(canonical(old))===JSON.stringify(canonical(wanted));
 }
 export function syncDir(dir: string) {
   // Windows cannot fsync a directory via Node. No power-loss durability claim there.
@@ -298,8 +277,8 @@ function transaction(operator: string,hash: string,height: number,instructions: 
   const withLifetime=setTransactionMessageLifetimeUsingBlockhash({blockhash:blockhash(hash),lastValidBlockHeight:BigInt(height)},withPayer);
   return compileTransaction(appendTransactionMessageInstructions(instructions,withLifetime));
 }
-export async function publish({rpc,operator,genesis=GENESIS,terms,stateDir,action='renew',loadSigner,notify=()=>{},wait=delay,legacyRecovery}: PublishOptions) {
-  keybytes(operator);keybytes(genesis);assert(['renew','publish','close','check'].includes(action),'unknown action');
+export async function publish({rpc,operator,genesis=GENESIS,terms,stateDir,action='publish',loadSigner,notify=()=>{},wait=delay,legacyRecovery}: PublishOptions) {
+  keybytes(operator);keybytes(genesis);assert(['publish','renew','close','check'].includes(action),'unknown action');
   const record=recordAddress(operator),unlock=lockState(stateDir);
   try {
     assert.equal(await rpc('getGenesisHash'),genesis,'wrong network');
@@ -314,12 +293,10 @@ export async function publish({rpc,operator,genesis=GENESIS,terms,stateDir,actio
     if(current)accountBytes(current,operator);else if(action==='close')return {record,status:'absent'};
     let framed;
     if(action!=='close') {
-      assert(terms?.operator===operator&&terms.genesis===genesis&&terms.v===5,'wrong publication identity');
-      const now=await anchorAt(rpc,await rpc('getSlot',[finalized]));const clock=await chainTime(rpc,now.slot);
-      assert(clock>=now.time&&clock-now.time<=60,'fresh finalized anchor required');
-      if(current&&await unchanged(rpc,current,record,operator,genesis,terms,now,clock))return {record,status:'unchanged'};
-      if(action==='check')return {record,status:'renewal-required'};
-      framed=frame({...terms,anchor_slot:now.slot,anchor_blockhash:now.hash});
+      assert(terms?.operator===operator&&terms.genesis===genesis&&terms.v===6,'wrong publication identity');
+      if(current&&unchanged(current,record,operator,genesis,terms))return {record,status:'unchanged'};
+      if(action==='check')return {record,status:'update-required'};
+      framed=frame(terms);
       if(!current){const rent=await rpc('getMinimumBalanceForRentExemption',[SPACE,finalized]);assert(integer(rent)&&rent<=7000000,'rent cap');
         instructions.push(getCreateAccountWithSeedInstruction({payer:createNoopSigner(address(operator)),newAccount:address(record),base:address(operator),baseAccount:createNoopSigner(address(operator)),seed:SEED,amount:rent,space:SPACE,programAddress:address(PROGRAM)}),recordInstruction(operator,record,0));}
       instructions.push(recordInstruction(operator,record,1,framed.payload));

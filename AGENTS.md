@@ -96,20 +96,18 @@ Use the host's service manager. Set up HTTPS for production; keep internal/metri
 
 **PASS:** the actual running instances use the intended settings and reject the protected-account probe. A file edit or successful quote is insufficient.
 
-## 4. Publish, renew and track upstream updates
+## 4. Publish the listing once and monitor Kora
 
-With the same signer environment and RPC, start:
+With the same signer environment and RPC, publish your persistent signed `v6` listing once:
 
 ```sh
-node runner.ts renew --watch \
+node runner.ts publish \
   --operator YOUR_OPERATOR_PUBLIC_KEY --url https://YOUR_OPERATOR_HOST/ \
   --config /PRIVATE/kora.toml --signers-config /PRIVATE/signers.toml \
-  --state-dir /PRIVATE/renewal
+  --state-dir /PRIVATE/listing-state
 ```
 
-It publishes on first run and checks hourly; unchanged terms renew after 24 chain hours and readers reject them at 48 hours. Save the finalized publication receipt. `unchanged` means an existing valid listing is current; an error is not registration.
-
-Install this exact command as **one supervised worker per signer**, with persistent private state. Stop the foreground worker before starting its service. No extra daily job or worker per region. Configure Kora and the worker to restart after failure/reboot; verify restart and state retention. Never delete `pending.json` or switch state directories to bypass an uncertain send; use [recovery instructions](docs/RENEWAL.md#when-a-check-fails).
+This creates or updates your signed SPL Record once and exits (`unchanged` if already published with matching terms). **No 24-hour renewal daemon or 48-hour TTL is required.** Re-run `publish` only when your URL, payment address or fee terms change. Clients verify live availability, SOL capacity and fee terms directly against stock Kora (`getConfig`, `getPayerSigner`, `estimateTransactionFee`) and Solana RPC (`getMultipleAccounts`). Never delete `pending.json` or switch state directories to bypass an uncertain send; use [recovery instructions](docs/RENEWAL.md#when-a-check-fails).
 
 Run independently:
 
@@ -117,11 +115,11 @@ Run independently:
 node runner.ts discover
 ```
 
-Require your derived record with a valid signature, current chain anchor, correct signer/payment/URL/mint and fees matching live Kora. Discovery alone does not prove the endpoint is responding or quotes are correct.
+Require your derived record with a valid signature, correct signer/payment/URL/mint and fees matching live Kora. Discovery alone does not prove the endpoint is responding or quotes are correct—live Kora checks (`getConfig`, `getPayerSigner`, `estimateTransactionFee`) and SOL balance checks establish readiness.
 
-Install the host's **five-minute Kora main update check** using step 1's revision comparison. Validate config before rollout, preserve signer/config/state, verify the deployed revision and repeat protection and authorized payment checks after rollout. Retain rollback; report a rollback/failed update as out of date. The listing runner does not update Kora, and this repository does not supply a universal host updater. Record and test the actual updater's schedule and commands; a pinned image alone is insufficient. Monitor service failure, low SOL and the last successful onchain renewal; alert at 30 hours of anchor age and verify alert delivery. A running process alone is not healthy renewal. The runner automatically reconciles/retries journaled attempts with lifetime data; old journals need the explicit migration in [recovery instructions](docs/RENEWAL.md#recover-an-old-journal-without-lifetime-data).
+Configure Kora to restart after failure/reboot and monitor service health and low SOL balance. Check `examples/operator/kora-release.json` (or `https://neiropay.com/kora-release.json`) for reviewed upstream Kora updates, validate config before rollout, preserve signer/config, verify the deployed revision and repeat protection checks after rollout.
 
-**PASS:** verified discovery, restart/state retention, one renewal worker, functioning main-update checks and monitoring. The first actual daily renewal remains a dated follow-up until observed; do not claim it already happened.
+**PASS:** verified discovery, live Kora config/quote check, Kora restart policy and low-SOL monitoring.
 
 ## 5. Prove a payment and report the result
 
