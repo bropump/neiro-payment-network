@@ -6,7 +6,6 @@
 
 ```sh
 node --test tools/kora-publisher/client/*.test.mjs
-cargo test --locked --manifest-path tools/kora-publisher/Cargo.toml --test pricing_modes
 ```
 
 The caller must authenticate and decode the SPL Record, check network/mint/authority/derived address, fetch current configuration and the quote directly, and independently obtain current slot, transaction cost and pricing inputs. Never use the operator's claimed fee as the independent cost. The checker does not perform discovery or validate a transaction's instructions. Before signing, separately validate the exact message, recipients, principal, reimbursement, signer set, program set, blockhash and spending authorization.

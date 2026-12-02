@@ -1,13 +1,13 @@
 # Publisher security boundaries
 
-Operator installation uses the [Node.js runner](script/README.md) and unchanged official Kora. Follow [AGENTS.md](../../AGENTS.md) for setup and acceptance checks. The optional [Rust reference](RUST-REFERENCE.md) has an older upstream dependency and different locking; it is not the operator installation path.
+Operator installation uses the [Node.js runner](script/README.md) and unchanged official Kora. Follow [AGENTS.md](../../AGENTS.md) for setup and acceptance checks.
 
 ## What the runner checks
 
 - The selected signer, expected network, record owner/authority/derived address and supported terms.
 - Live Kora identity, payment destination, price/oracle, NEIRO acceptance and the individual listing's deny entry before publication.
-- Independent Ed25519 attestation over the exact stored terms, record and network; strict v5 readers reject altered or legacy listings.
-- Finalized block anchors: unchanged terms renew after 24 chain hours; participating readers reject them at 48 hours. Host clocks do not determine validity.
+- Independent Ed25519 attestation over the exact stored terms, record and network; strict readers accept signed persistent v6 and existing v5 listings and reject altered or legacy v1–v4 listings.
+- Live availability and solvency are checked directly against Kora (`getConfig` + `estimateTransactionFee`) and on-chain SOL balance rather than a 48-hour renewal timer.
 - Rent, fee and transaction-size caps before signing; signatures are verified and the send is journaled before broadcast. Unknown outcomes block further signing until resolved.
 
 See the [format and client checks](../../docs/SPL-RECORD-LISTINGS.md) for the exact byte layout and [runner tests](script/) for executable checks.

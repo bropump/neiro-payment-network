@@ -12,14 +12,7 @@ Keep a short deployment note with the host, hostname, config paths and chosen fe
 
 ### Free RPC options
 
-Reuse working mainnet RPC access. If none is chosen, use the Helius dashboard route below; Quicknode x402 is an advanced integration to select only when requested or an adapter already exists.
-
-You can start with free RPC access. These are provider allowances, not free Solana transactions: the operator still funds SOL fees, account rent and hosting. Limits below were checked on **8 October 2026**; check the linked provider documentation during setup.
-
-| Provider | Free access | How to connect |
-|---|---|---|
-| **Helius** | 1 million credits/month; 10 requests/second and 1 `sendTransaction`/second | [Sign up for the free plan](https://dashboard.helius.dev/signup?plan=free), create an API key and copy the mainnet RPC URL from the dashboard. Use that private URL for both services. |
-| **Quicknode x402 — advanced** | Up to 1 million credits per wallet/month through its test-token faucet route | Agent access was tested. Requires a separately implemented private RPC adapter; no adapter installer is included here. See the integration notes below. |
+Reuse working mainnet RPC access if you already have one. Otherwise start with the **Helius free plan** (1 million credits/month; 10 requests/second and 1 `sendTransaction`/second). Free allowances cover RPC access, not the operator's SOL costs, rent or hosting.
 
 **Set up Helius:**
 
@@ -27,20 +20,7 @@ You can start with free RPC access. These are provider allowances, not free Sola
 2. Copy the full **mainnet RPC URL** into private storage. Use that same URL for Kora's `RPC_URL` and the runner's `SOLANA_RPC_URL`. The Sender endpoint only submits transactions; use the full RPC service.
 3. Obtain or reuse the separate Jupiter API key, then return to AGENTS.md to continue installation.
 
-The free dashboard plan is separate from [Helius's agent signup](https://www.helius.dev/agents), which currently requires 1 USDC and approximately 0.001 SOL. [Helius pricing](https://www.helius.dev/pricing).
-
-<details>
-<summary>Quicknode x402: agent bootstrap tested; adapter integration required</summary>
-
-Choose this route when requested, or when a working adapter is already available. These are integration requirements, not a supplied installer. An agent must implement and verify the missing adapter before using it for an operator.
-
-**For agent-managed Quicknode access:** follow the provider's [x402 instructions](https://x402.quicknode.com/llms.txt). Generate and privately persist a dedicated Base Sepolia wallet; sign in through `/auth`, claim `/drip`, and exchange faucet test USDC for credits. The current faucet grants 10 test USDC; 1 buys 100,000 credits. Send authenticated RPC requests to `https://x402.quicknode.com/solana-mainnet`. The funding chain is separate from the RPC network: this route was tested against real Solana mainnet.
-
-The faucet can be claimed again each UTC calendar month, subject to its daily budget. The shared free usage cap resets at 00:00 UTC on the first; credits do not refill merely because the date changes. Automate authentication refresh, credit purchases from test tokens and monthly faucet claims. Do not switch to real-money payments without an authorized budget.
-
-The agent must install and supervise a private adapter that adds the Bearer token and handles that lifecycle, then point `RPC_URL` and `SOLANA_RPC_URL` at it. Keep wallet secrets and tokens private, preserve RPC response bytes (including large integers), and expose the adapter only to the two services. **This repository does not currently ship that adapter.** Our isolated adapter tests passed mainnet discovery, unsigned simulations and Kora NEIRO quoting; signed settlement, unattended monthly replenishment and production reliability through this route remain unverified. Complete the checks in AGENTS.md before declaring an operator ready.
-
-</details>
+The free dashboard plan is separate from [Helius's agent signup](https://www.helius.dev/agents), which requires 1 USDC and approximately 0.001 SOL. [Helius pricing](https://www.helius.dev/pricing).
 
 **Jupiter remains separate.** The tested stock Kora build with `price_source = "Jupiter"` requires `JUPITER_API_KEY`. Jupiter's public price API and MCP work keylessly, but they do not replace that setting in unchanged Kora. Obtain a [free Jupiter key](https://developers.jup.ag/docs/portal/setup); keep Kora and its SDK unchanged.
 
