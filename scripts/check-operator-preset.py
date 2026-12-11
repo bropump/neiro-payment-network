@@ -10,9 +10,9 @@ base = root / "examples" / "operator"
 lock = json.loads((base / "kora-release.json").read_text())
 assert re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?", lock["version"])
 assert lock["schema_version"] == 2
-assert lock["channel"] == "main" and lock["tag"] == "edge"
+assert (lock["channel"], lock["tag"]) in {("main", "edge"), ("stable", "v" + lock["version"])}
 assert re.fullmatch(r"[0-9a-f]{40}", lock["upstream_commit"])
-assert lock["image_tag"] == lock["upstream_commit"][:7]
+assert lock["image_tag"] == (lock["tag"] if lock["channel"] == "stable" else lock["upstream_commit"][:7])
 assert re.fullmatch(r"ghcr\.io/solana-foundation/kora@sha256:[0-9a-f]{64}", lock["image"])
 assert set(lock["config_sha256"]) == {"kora.toml", "signers.toml"}, "Both reviewed TOML hashes are required"
 for name, expected in lock["config_sha256"].items():

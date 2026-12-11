@@ -14,16 +14,22 @@ function changedFields(a,b,path=''){
 
 function officialImageTag(digest){
   // Public registry metadata only, never platform/container configuration.
-  const metadata=JSON.parse(execFileSync('docker',['buildx','imagetools','inspect','--format','{{json .Image}}',`ghcr.io/solana-foundation/kora@${digest}`],{encoding:'utf8',timeout:120000}));
+  const reference='ghcr.io/solana-foundation/kora@'+digest;
+  const manifest=JSON.parse(execFileSync('docker',['buildx','imagetools','inspect','--raw',reference],{encoding:'utf8',timeout:120000}));
+  const platform=manifest.manifests?.find(m=>m.platform?.os==='linux'&&m.platform.architecture==='amd64');
+  if(manifest.manifests && !platform)throw Error('Prior image lacks linux/amd64');
+  const metadata=JSON.parse(execFileSync('docker',['buildx','imagetools','inspect','--format','{{json .Image}}',
+    platform ? 'ghcr.io/solana-foundation/kora@'+platform.digest : reference],{encoding:'utf8',timeout:120000}));
   const labels=metadata.config?.Labels??{},revision=labels['org.opencontainers.image.revision'];
   if(labels['org.opencontainers.image.source']!=='https://github.com/solana-foundation/kora'||!/^[a-f0-9]{40}$/.test(revision??''))throw Error('Previous image provenance unavailable; no rollout attempted');
-  return revision.slice(0,7);
+  const version=labels['org.opencontainers.image.version'];
+  return /^v[0-9]+\.[0-9]+\.[0-9]+$/.test(version) ? version : revision.slice(0,7);
 }
 
 
 export async function updateBunny({app,key,name='stock-kora',lock,enableMetadata=false,setRateLimit=false,fetchFn=fetch,pause=ms=>new Promise(r=>setTimeout(r,ms)),now=Date.now,timeout=300000,resolveImageTag=officialImageTag}) {
   if(!app || !key)throw Error('Missing Bunny deployment credential/reference');
-  if(lock.channel!=='main'||!/^ghcr\.io\/solana-foundation\/kora@sha256:[a-f0-9]{64}$/.test(lock.image)||!/^sha256:[a-f0-9]{64}$/.test(lock.runtime_image_digest)||!/^[a-f0-9]{40}$/.test(lock.upstream_commit))throw Error('Invalid verified main image pin');
+  if(!(lock.channel==='main'||(lock.channel==='stable'&&lock.tag==='v'+lock.version&&lock.image_tag===lock.tag))||!/^ghcr\.io\/solana-foundation\/kora@sha256:[a-f0-9]{64}$/.test(lock.image)||!/^sha256:[a-f0-9]{64}$/.test(lock.runtime_image_digest)||!/^[a-f0-9]{40}$/.test(lock.upstream_commit))throw Error('Invalid verified main image pin');
   const apiBase=`https://api.bunny.net/mc/apps/${encodeURIComponent(app)}`;
   async function read(path){
     if(!['/overview','/endpoints'].includes(path))throw Error('Forbidden platform configuration read');
@@ -68,6 +74,9 @@ export async function updateBunny({app,key,name='stock-kora',lock,enableMetadata
         if (!Object.hasOwn(tokenPolicy, field)) tokenPolicy[field] = false;
       }
     }
+  }
+  if (lock.upstream_commit === '4f6d706a0073530c9058ca1512120768965eb812') {
+    expected.getConfig.validation_config.sponsor_only_programs ??= [];
   }
   const needsMetadata=enableMetadata&&!before.getConfig.validation_config.token_2022.allow_token_metadata_instructions;
   const next={imageTag:lock.image_tag,imageDigest:lock.image.split('@')[1]};

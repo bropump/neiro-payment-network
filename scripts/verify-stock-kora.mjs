@@ -10,7 +10,7 @@ const configDir = resolve(root, 'examples/operator');
 const lock = JSON.parse(readFileSync(resolve(configDir, 'kora-release.json'), 'utf8'));
 if (!/^ghcr\.io\/solana-foundation\/kora@sha256:[a-f0-9]{64}$/.test(lock.image) ||
     !/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$/.test(lock.version)) throw Error('Invalid upstream lock');
-if(lock.channel!=='main' || !/^[a-f0-9]{40}$/.test(lock.upstream_commit)) throw Error('Official main pin required');
+if(!(lock.channel==='main'||(lock.channel==='stable'&&lock.tag==='v'+lock.version&&lock.image_tag===lock.tag)) || !/^[a-f0-9]{40}$/.test(lock.upstream_commit)) throw Error('Official main pin required');
 const args = process.argv.slice(2);
 if (args.length && (args.length !== 2 || args[0] !== '--binary')) throw Error('Usage: verify-stock-kora.mjs [--binary /path/to/stock/kora]');
 const native = args.length ? resolve(args[1]) : undefined;
@@ -36,7 +36,11 @@ function invoke(commandArgs) {
     '-e', 'KORA_PRIVATE_KEY', '--mount', `type=bind,src=${configDir},dst=/config,readonly`,
     '--entrypoint', 'kora', lock.image, ...commandArgs], {env, encoding:'utf8', timeout:180000});
 }
-const metadata=JSON.parse(execFileSync('docker',['buildx','imagetools','inspect','--format','{{json .Image}}',lock.image],
+const manifest=JSON.parse(execFileSync('docker',['buildx','imagetools','inspect','--raw',lock.image],{encoding:'utf8'}));
+const amd64=manifest.manifests?.find(entry=>entry.platform?.os==='linux'&&entry.platform.architecture==='amd64');
+if(amd64 && amd64.digest!==lock.runtime_image_digest) throw Error('Pinned amd64 digest differs from the official image index');
+const platformImage=amd64 ? lock.image.split('@')[0]+'@'+amd64.digest : lock.image;
+const metadata=JSON.parse(execFileSync('docker',['buildx','imagetools','inspect','--format','{{json .Image}}',platformImage],
   {encoding:'utf8',timeout:120000}));
 if(metadata.config?.Labels?.['org.opencontainers.image.revision']!==lock.upstream_commit ||
    metadata.config?.Labels?.['org.opencontainers.image.source']!=='https://github.com/solana-foundation/kora')

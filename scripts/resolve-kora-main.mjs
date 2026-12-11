@@ -27,7 +27,9 @@ export async function resolveMain() {
   if (!/^sha256:[a-f0-9]{64}$/.test(manifest.digest)) throw new Error('Invalid official image digest');
   const image = `${repository}@${manifest.digest}`;
   // Inspect the immutable reference, so a moving edge tag cannot mix revisions.
-  const metadata = inspect(image, 'Image');
+  const amd64 = manifest.manifests?.find(m => m.platform?.os === 'linux' && m.platform.architecture === 'amd64');
+  if (manifest.manifests && !amd64) throw new Error('Official image lacks linux/amd64');
+  const metadata = inspect(amd64 ? repository+'@'+amd64.digest : image, 'Image');
   const labels = metadata.config?.Labels ?? {};
   const revision = labels['org.opencontainers.image.revision'];
   if (labels['org.opencontainers.image.source'] !== upstream || !/^[a-f0-9]{40}$/.test(revision ?? ''))
