@@ -2,12 +2,13 @@
   "schema_version": 2,
   "profile": "neiro-broad-programs",
   "upstream": "https://github.com/solana-foundation/kora",
-  "tag": "edge",
-  "version": "3.0.0",
-  "upstream_commit": "5ab6494af08129a2de878c72aa51deacb40615e6",
-  "image": "ghcr.io/solana-foundation/kora@sha256:3eab902515c7a7b6c719bce58f7b83d0af8bc1c6341b23c8dffcc8a7f5c98376",
+  "tag": "v3.1.0",
+  "version": "3.1.0",
+  "upstream_commit": "4f6d706a0073530c9058ca1512120768965eb812",
+  "image": "ghcr.io/solana-foundation/kora@sha256:4f120544db3833ca56960d2ad27c74204e3ec0468f3bf2ee080d54dc512ac811",
   "published_image_platforms": [
-    "linux/amd64"
+    "linux/amd64",
+    "linux/arm64"
   ],
   "config_sha256": {
     "kora.toml": "8793ad119d3cc44df9ea430bc5feab83a9b69abaf7c6ff7105b986775f39da25",
@@ -29,11 +30,11 @@
     "enabled_in_current_template": false,
     "upstream_issue": "https://github.com/solana-foundation/kora/issues/683"
   },
-  "channel": "main",
-  "upstream_main_head": "5ab6494af08129a2de878c72aa51deacb40615e6",
-  "image_tag": "5ab6494",
+  "channel": "stable",
+  "upstream_main_head": "057b13cf3cad8b3d111cdbcf3bbd3d2f131b1a88",
+  "image_tag": "v3.1.0",
   "metadata_minimum_commit": "d5a7e64b9e5603cfea5d4c5196553a60f19f9f7e",
-  "runtime_image_digest": "sha256:cf7043e08f500acf218b948400a051af03e182c075f030174f7895e7fbabc433",
+  "runtime_image_digest": "sha256:f16bb8e826f07f104343471863c9baae79cb7f1bd3a7596bf9f269b1f935bbd9",
   "reviewed_at": "2026-11-26",
   "request_limits": {
     "global_per_process_rps": 10,
