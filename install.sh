@@ -87,8 +87,8 @@ elif command -v python3 >/dev/null; then unpack=python3
 else fail 'Install unzip on this machine and retry.'; fi
 
 # Release records are data, never sourced or evaluated. Keep this format stable.
-# npn-docker arm64 0.10.4 252f99fe9058484c23b50b0be0beb10827928e36f37360faceb2cc60f8c2d725
-# npn-docker amd64 0.10.4 101709aa2b63647c04115287c97a4b8e482257a1c8d59758ac1522951a3776d1
+# npn-docker arm64 0.10.5 f1add02ddc0391010ca019da8cddf14f9f9bb72da47ccfc84717b18810a9cba0
+# npn-docker amd64 0.10.5 abece377e4ed12e485e629a744c64f1c207dfb32be9bd0a86e61f2d68c2a54a0
 release() {
     awk -v arch="$arch" '$1=="#" && $2=="npn-docker" && $3==arch {
         if (NF!=5 || $4 !~ /^[0-9]+\.[0-9]+\.[0-9]+$/ || length($4)>24 ||
@@ -159,6 +159,35 @@ else
 fi
 start="$tmp/${file%.zip}/Start.command"
 [ -f "$start" ] || fail 'The launcher is missing. Check the release.'
+volume=npn-operator-home
+engine() { client --host "$socket" "$@"; }
+# Wallet continuity guard. Keep this identical in the ZIP and the GitHub launcher.
+marker="$base/wallet-volume-v1"
+[ ! -L "$marker" ] || fail 'Wallet record is a symbolic link. Check your NPN installation.'
+volumes=$(engine volume ls --format '{{.Name}}') || fail 'Cannot check wallet storage. Check Docker and retry.'
+if ! printf '%s\n' "$volumes" | grep -Fxq "$volume"; then
+    [ ! -e "$marker" ] || fail "Wallet storage $volume is missing. Return to the original Docker engine or restore your backup. Nothing was created."
+    if [ -e "$base/docker-host" ] || [ -e "$base/release-arm64" ] || [ -e "$base/release-amd64" ]; then
+        printf 'Previous NPN install found, but %s is missing. Check the original Docker engine first.\n' "$volume" >&2
+        printf 'Press Return to stop. Only for a fresh setup, type new: ' >&2
+        IFS= read -r answer || exit 1
+        [ "$answer" = new ] || fail 'Stopped without creating a wallet volume.'
+    fi
+    token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    [ "${#token}" = 32 ] || fail 'Could not create a wallet volume identifier.'
+    engine volume create --label "app.neiropay.storage=$token" "$volume" >/dev/null || fail 'Could not create wallet storage.'
+fi
+host_id=$(engine info --format '{{.ID}}') || fail 'Cannot identify the Docker engine.'
+storage_id=$(engine volume inspect --format '{{.CreatedAt}} {{if .Labels}}{{index .Labels "app.neiropay.storage"}}{{end}}' "$volume") || fail 'Cannot inspect wallet storage.'
+[ -n "$host_id" ] && [ -n "$storage_id" ] || fail 'Cannot identify wallet storage.'
+identity="$host_id $volume $storage_id"
+if [ -e "$marker" ]; then
+    [ -f "$marker" ] && [ "$(cat "$marker")" = "$identity" ] ||
+        fail 'This Docker engine or wallet volume has changed. Check your original Docker installation before starting NPN.'
+else
+    ( set -C; printf '%s\n' "$identity" > "$marker" ) || fail 'Cannot save the wallet volume record.'
+fi
+# End wallet continuity guard.
 printf '# npn-docker %s %s\n' "$arch" "$choice" > "$tmp/verified"
 mv -f "$tmp/verified" "$record"
 if [ ! -f "$base/docker-host" ]; then
