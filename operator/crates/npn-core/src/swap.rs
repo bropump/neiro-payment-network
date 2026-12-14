@@ -196,10 +196,15 @@ pub(crate) async fn simulate(
         .await
         .context("Transaction simulation unavailable")?;
     let result = response.get("value").context("Missing simulation result")?;
-    ensure!(
-        result.get("err") == Some(&Value::Null),
-        "Transaction simulation failed. Refresh your balance and review again."
-    );
+    if result.get("err") != Some(&Value::Null) {
+        let err_detail = result
+            .get("err")
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".into());
+        anyhow::bail!(
+            "Transaction simulation failed ({err_detail}). Refresh your balance and review again."
+        );
+    }
     Ok(result.clone())
 }
 fn output_amount(result: &Value, owner: Pubkey, rent: u64) -> Result<u64> {
@@ -302,11 +307,20 @@ impl SwapService {
             u64::from_le_bytes(source.data[64..72].try_into()?) >= amount,
             "Amount exceeds your NEIRO balance."
         );
-        let (rent, (block, expires)) = tokio::try_join!(
+        let (sol_balance, rent, (block, expires)) = tokio::try_join!(
+            rpc.get_balance_with_commitment(&owner, CommitmentConfig::confirmed()),
             rpc.get_minimum_balance_for_rent_exemption(165),
             rpc.get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
         )
         .context("Cannot get current swap terms")?;
+        let min_sol = rent.saturating_add(10_000);
+        ensure!(
+            sol_balance.value >= min_sol,
+            "Need at least {:.5} SOL temporarily to open the WSOL swap account (refunded in the same tx). Current balance: {:.6} SOL (short by {:.5} SOL).",
+            min_sol as f64 / 1e9,
+            sol_balance.value as f64 / 1e9,
+            (min_sol - sol_balance.value) as f64 / 1e9,
+        );
         let seed = format!("{:032x}", rand::random::<u128>());
         let (preview, temp) = draft(owner, block, &seed, amount, 1, rent, false)?;
         let expected = output_amount(&simulate(&rpc, &preview, Some(temp)).await?, owner, rent)?;
@@ -656,6 +670,7 @@ mod tests {
                         context(json!([null]))
                     }
                 }
+                RpcRequest::GetBalance => context(json!(10_000_000)),
                 _ => panic!("Unexpected simulated RPC method {request:?}"),
             };
             Ok(response)
