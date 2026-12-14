@@ -238,6 +238,7 @@ pub fn render(f: &mut Frame, area: Rect, d: &SwapDialog, s: &EngineSnapshot, hit
             q.minimum(),
             q.fee(),
             q.rent(),
+            q.sponsor_fee_neiro(),
             q.seconds_remaining(),
         )
     });
@@ -250,29 +251,39 @@ fn swap_terms(
     minimum: u64,
     fee: u64,
     rent: u64,
+    sponsor_fee_neiro: Option<u64>,
     seconds: u64,
 ) -> (Vec<Line<'static>>, u64) {
-    (
-        vec![
-            Line::styled(
-                localized!("You pay      {} NEIRO", units(amount, 6)),
-                theme::strong(),
-            ),
-            Line::styled(
-                localized!("Estimated    {} SOL", units(expected, 9)),
-                theme::accent_bold(),
-            ),
-            Line::from(localized!("Minimum      {} SOL", units(minimum, 9))),
-            Line::from(""),
-            Line::from(localized!("Network fee     {} SOL", units(fee, 9))),
-            Line::from(localized!("Refundable rent {} SOL", units(rent, 9))),
-            Line::styled(
-                localized!("Raydium · 0.5% slippage · {seconds}s remaining", seconds),
-                theme::muted_style(),
-            ),
-        ],
-        seconds,
-    )
+    let mut lines = vec![
+        Line::styled(
+            localized!("You pay      {} NEIRO", units(amount, 6)),
+            theme::strong(),
+        ),
+        Line::styled(
+            localized!("Estimated    {} SOL", units(expected, 9)),
+            theme::accent_bold(),
+        ),
+        Line::from(localized!("Minimum      {} SOL", units(minimum, 9))),
+        Line::from(""),
+    ];
+    if let Some(neiro_fee) = sponsor_fee_neiro {
+        lines.push(Line::styled(
+            format!("Gasless fee     {} NEIRO", units(neiro_fee, 6)),
+            theme::sky_bold(),
+        ));
+        lines.push(Line::from("Rent fronted    0 SOL needed"));
+    } else {
+        lines.push(Line::from(localized!("Network fee     {} SOL", units(fee, 9))));
+        lines.push(Line::from(localized!(
+            "Refundable rent {} SOL",
+            units(rent, 9)
+        )));
+    }
+    lines.push(Line::styled(
+        localized!("Raydium · 0.5% slippage · {seconds}s remaining", seconds),
+        theme::muted_style(),
+    ));
+    (lines, seconds)
 }
 
 fn draw(

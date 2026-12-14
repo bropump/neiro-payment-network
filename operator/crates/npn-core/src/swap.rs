@@ -39,6 +39,17 @@ const VAULT_A: Pubkey = solana_sdk::pubkey!("Aooy1NjoezvhAxrsJGoV35KCfDTxgmQ6TsS
 const VAULT_B: Pubkey = solana_sdk::pubkey!("Axv6REXfurAwU1uSN2To5FPW3ZMbFo1wxhebU7aDnkAm");
 const WSOL: Pubkey = solana_sdk::pubkey!("So11111111111111111111111111111111111111112");
 const QUOTE_LIFETIME: Duration = Duration::from_secs(60);
+const NETWORK_DIRECTORY_URL: &str = "https://neiropay.com/api/network";
+const FALLBACK_RESCUE_SPONSOR_URL: &str = "https://mc-9shxc35c6x.b-cdn.net/";
+const MIN_SPONSOR_LAMPORTS: u64 = 5_000_000;
+const MAX_RESCUE_FEE_NEIRO: u64 = 25_000_000;
+
+#[derive(Clone, Debug)]
+struct RescueSponsor {
+    url: String,
+    payer: Pubkey,
+    fee_neiro: u64,
+}
 
 /// Only a locally built and successfully simulated transaction can become a reviewed quote.
 pub struct SwapQuote {
@@ -51,6 +62,7 @@ pub struct SwapQuote {
     minimum: u64,
     rent: u64,
     fee: u64,
+    sponsor: Option<RescueSponsor>,
 }
 impl SwapQuote {
     pub fn amount(&self) -> u64 {
@@ -68,6 +80,9 @@ impl SwapQuote {
     pub fn fee(&self) -> u64 {
         self.fee
     }
+    pub fn sponsor_fee_neiro(&self) -> Option<u64> {
+        self.sponsor.as_ref().map(|s| s.fee_neiro)
+    }
     pub fn seconds_remaining(&self) -> u64 {
         QUOTE_LIFETIME
             .saturating_sub(self.created.elapsed())
@@ -78,11 +93,20 @@ impl SwapQuote {
             self.seconds_remaining() > 0,
             "Quote expired. Request a fresh quote."
         );
-        let reason = format!(
-            "Swap {} NEIRO for at least {} SOL in your NPN operator wallet",
-            units(self.amount, 6),
-            units(self.minimum, 9)
-        );
+        let reason = if let Some(s) = &self.sponsor {
+            format!(
+                "Swap {} NEIRO (+ {} NEIRO gasless fee) for at least {} SOL in your NPN operator wallet",
+                units(self.amount, 6),
+                units(s.fee_neiro, 6),
+                units(self.minimum, 9)
+            )
+        } else {
+            format!(
+                "Swap {} NEIRO for at least {} SOL in your NPN operator wallet",
+                units(self.amount, 6),
+                units(self.minimum, 9)
+            )
+        };
         auth.authorize_swap(&reason)?;
         Ok(ApprovedSwap(self))
     }
@@ -165,6 +189,193 @@ fn draft(
         )?);
     }
     Ok((Message::new_with_blockhash(&ix, Some(&owner), &block), temp))
+}
+
+/// Build an atomic 0-SOL peer-sponsored rescue swap where a peer NPN Kora operator
+/// fronts the temporary WSOL account rent and gets both exact rent + NEIRO fee back
+/// inside the same transaction.
+#[allow(clippy::too_many_arguments)]
+fn draft_rescue(
+    owner: Pubkey,
+    sponsor: Pubkey,
+    sponsor_payment: Pubkey,
+    block: Hash,
+    seed: &str,
+    amount: u64,
+    minimum: u64,
+    rent: u64,
+    fee_neiro: u64,
+    close: bool,
+) -> Result<(Message, Pubkey)> {
+    ensure!(
+        owner != sponsor && amount > 0 && minimum > 0 && (1..=4_000_000).contains(&rent),
+        "Invalid gasless swap terms or account rent."
+    );
+    let token = spl_token_interface::id();
+    let neiro_mint = Pubkey::from_str(NEIRO_MINT)?;
+    let temp = Pubkey::create_with_seed(&owner, seed, &token)?;
+    let source = neiro_ata(&owner);
+    let meta = vec![
+        AccountMeta::new_readonly(token, false),
+        AccountMeta::new(POOL, false),
+        AccountMeta::new_readonly(AUTHORITY, false),
+        AccountMeta::new(VAULT_A, false),
+        AccountMeta::new(VAULT_B, false),
+        AccountMeta::new(source, false),
+        AccountMeta::new(temp, false),
+        AccountMeta::new_readonly(owner, true),
+    ];
+    let mut data = vec![16]; // Raydium SwapBaseInV2
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.extend_from_slice(&minimum.to_le_bytes());
+    let mut ix = vec![
+        solana_system_interface::instruction::create_account_with_seed(
+            &sponsor, &temp, &owner, seed, rent, 165, &token,
+        ),
+        spl_token_interface::instruction::initialize_account3(&token, &temp, &WSOL, &owner)?,
+        Instruction::new_with_bytes(RAYDIUM, &data, meta),
+    ];
+    if close {
+        ensure!(
+            fee_neiro > 0 && fee_neiro <= MAX_RESCUE_FEE_NEIRO,
+            "Gasless rescue fee is outside safety bounds."
+        );
+        let sponsor_ata = neiro_ata(&sponsor_payment);
+        ix.push(spl_token_interface::instruction::close_account(
+            &token, &temp, &owner, &owner, &[],
+        )?);
+        ix.push(solana_system_interface::instruction::transfer(
+            &owner, &sponsor, rent,
+        ));
+        ix.push(spl_token_interface::instruction::transfer_checked(
+            &token,
+            &source,
+            &neiro_mint,
+            &sponsor_ata,
+            &owner,
+            &[],
+            fee_neiro,
+            6,
+        )?);
+    }
+    Ok((Message::new_with_blockhash(&ix, Some(&sponsor), &block), temp))
+}
+
+fn is_public_https_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    !(h == "localhost"
+        || h.ends_with(".local")
+        || h.starts_with("127.")
+        || h.starts_with("10.")
+        || h.starts_with("192.168.")
+        || h.starts_with("169.254.")
+        || h == "::1"
+        || h == "[::1]")
+}
+
+async fn kora_rpc_call(
+    http: &reqwest::Client,
+    url: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let resp = http
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("Peer operator {url} did not respond"))?;
+    let status = resp.status();
+    let payload: Value = resp
+        .json()
+        .await
+        .with_context(|| format!("Invalid JSON response from peer operator ({status})"))?;
+    if let Some(err) = payload.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        anyhow::bail!("Peer operator rejected {method}: {msg}");
+    }
+    payload
+        .get("result")
+        .cloned()
+        .context("Missing result field from peer operator")
+}
+
+async fn discover_rescue_sponsor_urls(http: &reqwest::Client, owner: Pubkey) -> Vec<String> {
+    let owner_str = owner.to_string();
+    let mut urls: Vec<String> = Vec::new();
+    if let Ok(resp) = http
+        .get(NETWORK_DIRECTORY_URL)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        if let Ok(json) = resp.json::<Value>().await {
+            if let Some(ops) = json.get("operators").and_then(|v| v.as_array()) {
+                let mut candidates: Vec<(u64, u64, String)> = ops
+                    .iter()
+                    .filter_map(|op| {
+                        let responding = op.get("responding").and_then(|v| v.as_bool())?;
+                        if !responding {
+                            return None;
+                        }
+                        let payer = op.get("payer").and_then(|v| v.as_str())?;
+                        if payer == owner_str {
+                            return None;
+                        }
+                        let lamports = op.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if lamports < MIN_SPONSOR_LAMPORTS {
+                            return None;
+                        }
+                        let url = op.get("url").and_then(|v| v.as_str())?;
+                        if !is_public_https_url(url) {
+                            return None;
+                        }
+                        let quote_raw = op
+                            .get("quoteRaw")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(u64::MAX);
+                        let latency = op
+                            .get("quoteLatencyMs")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(u64::MAX);
+                        Some((quote_raw, latency, url.to_string()))
+                    })
+                    .collect();
+                candidates.sort_by_key(|(q, l, _)| (*q, *l));
+                for (_, _, url) in candidates.into_iter().take(3) {
+                    if !urls.iter().any(|u| u == &url) {
+                        urls.push(url);
+                    }
+                }
+            }
+        }
+    }
+    if !urls
+        .iter()
+        .any(|u| u.trim_end_matches('/') == FALLBACK_RESCUE_SPONSOR_URL.trim_end_matches('/'))
+    {
+        urls.push(FALLBACK_RESCUE_SPONSOR_URL.to_string());
+    }
+    urls
 }
 
 pub(crate) async fn mainnet(rpc: &RpcClient) -> Result<()> {
@@ -303,8 +514,9 @@ impl SwapService {
                 && source.data[108] == 1,
             "The NEIRO token account is unavailable or frozen."
         );
+        let neiro_balance = u64::from_le_bytes(source.data[64..72].try_into()?);
         ensure!(
-            u64::from_le_bytes(source.data[64..72].try_into()?) >= amount,
+            neiro_balance >= amount,
             "Amount exceeds your NEIRO balance."
         );
         let (sol_balance, rent, (block, expires)) = tokio::try_join!(
@@ -314,14 +526,12 @@ impl SwapService {
         )
         .context("Cannot get current swap terms")?;
         let min_sol = rent.saturating_add(10_000);
-        ensure!(
-            sol_balance.value >= min_sol,
-            "Need at least {:.5} SOL temporarily to open the WSOL swap account (refunded in the same tx). Current balance: {:.6} SOL (short by {:.5} SOL).",
-            min_sol as f64 / 1e9,
-            sol_balance.value as f64 / 1e9,
-            (min_sol - sol_balance.value) as f64 / 1e9,
-        );
         let seed = format!("{:032x}", rand::random::<u128>());
+        if sol_balance.value < min_sol {
+            return self
+                .quote_rescue(&rpc, owner, neiro_balance, amount, rent, block, expires, &seed)
+                .await;
+        }
         let (preview, temp) = draft(owner, block, &seed, amount, 1, rent, false)?;
         let expected = output_amount(&simulate(&rpc, &preview, Some(temp)).await?, owner, rent)?;
         let minimum = expected - expected / 200;
@@ -345,8 +555,194 @@ impl SwapService {
             minimum,
             rent,
             fee,
+            sponsor: None,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn quote_rescue(
+        &self,
+        rpc: &RpcClient,
+        owner: Pubkey,
+        neiro_balance: u64,
+        requested_amount: u64,
+        rent: u64,
+        block: Hash,
+        expires: u64,
+        seed: &str,
+    ) -> Result<SwapQuote> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .context("Cannot initialize HTTP client for gasless rescue swap")?;
+        let candidates = discover_rescue_sponsor_urls(&http, owner).await;
+        let mut last_err = anyhow!(
+            "No peer NPN operator is available to sponsor a 0-SOL rescue swap right now."
+        );
+
+        for url in candidates {
+            let attempt: Result<SwapQuote> = async {
+                let signer_info = kora_rpc_call(&http, &url, "getPayerSigner", json!([])).await?;
+                let sponsor_payer = Pubkey::from_str(
+                    signer_info
+                        .get("signer_address")
+                        .and_then(|v| v.as_str())
+                        .context("Peer operator omitted signer_address")?,
+                )?;
+                let sponsor_payment = Pubkey::from_str(
+                    signer_info
+                        .get("payment_address")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_else(|| {
+                            signer_info
+                                .get("signer_address")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                        }),
+                )?;
+                ensure!(
+                    sponsor_payer != owner,
+                    "Peer operator resolved to this wallet"
+                );
+
+                // First preview using requested_amount to estimate SOL output and build a realistic fee probe.
+                let (preview, temp) = draft_rescue(
+                    owner,
+                    sponsor_payer,
+                    sponsor_payment,
+                    block,
+                    seed,
+                    requested_amount,
+                    1,
+                    rent,
+                    0,
+                    false,
+                )?;
+                let mut expected =
+                    output_amount(&simulate(rpc, &preview, Some(temp)).await?, owner, rent)?;
+                let mut minimum = expected - expected / 200;
+
+                let (probe_msg, _) = draft_rescue(
+                    owner,
+                    sponsor_payer,
+                    sponsor_payment,
+                    block,
+                    seed,
+                    requested_amount,
+                    minimum,
+                    rent,
+                    1_000_000,
+                    true,
+                )?;
+                let probe_tx = TransactionUtil::new_unsigned_versioned_transaction(
+                    VersionedMessage::Legacy(probe_msg),
+                );
+                let probe_wire = TransactionUtil::encode_versioned_transaction(&probe_tx)?;
+                let est = kora_rpc_call(
+                    &http,
+                    &url,
+                    "estimateTransactionFee",
+                    json!({
+                        "transaction": probe_wire,
+                        "fee_token": NEIRO_MINT,
+                        "signer_key": sponsor_payer.to_string(),
+                        "sig_verify": false,
+                    }),
+                )
+                .await?;
+                let raw_fee = est
+                    .get("fee_in_token")
+                    .and_then(|v| v.as_u64())
+                    .context("Peer operator did not quote a NEIRO fee")?;
+                // Add a 2% safety buffer so minor SOL/NEIRO price ticks between quote and submit never reject.
+                let sponsor_fee_neiro = raw_fee
+                    .saturating_mul(102)
+                    .saturating_add(99)
+                    / 100;
+                ensure!(
+                    sponsor_fee_neiro > 0 && sponsor_fee_neiro <= MAX_RESCUE_FEE_NEIRO,
+                    "Peer operator quoted an unusually high fee ({} NEIRO).",
+                    units(sponsor_fee_neiro, 6)
+                );
+                ensure!(
+                    neiro_balance > sponsor_fee_neiro,
+                    "Need more than {} NEIRO to cover the gasless swap fee.",
+                    units(sponsor_fee_neiro, 6)
+                );
+
+                // If user requested "All" (or amount + fee > balance), trim swap_amount so total fits.
+                let swap_amount = if requested_amount.saturating_add(sponsor_fee_neiro) > neiro_balance {
+                    let trimmed = neiro_balance.saturating_sub(sponsor_fee_neiro);
+                    ensure!(
+                        trimmed > 0,
+                        "Need more NEIRO to cover both the swap and {} NEIRO gasless fee.",
+                        units(sponsor_fee_neiro, 6)
+                    );
+                    let (trimmed_preview, trimmed_temp) = draft_rescue(
+                        owner,
+                        sponsor_payer,
+                        sponsor_payment,
+                        block,
+                        seed,
+                        trimmed,
+                        1,
+                        rent,
+                        0,
+                        false,
+                    )?;
+                    expected = output_amount(
+                        &simulate(rpc, &trimmed_preview, Some(trimmed_temp)).await?,
+                        owner,
+                        rent,
+                    )?;
+                    minimum = expected - expected / 200;
+                    trimmed
+                } else {
+                    requested_amount
+                };
+
+                let (message, _) = draft_rescue(
+                    owner,
+                    sponsor_payer,
+                    sponsor_payment,
+                    block,
+                    seed,
+                    swap_amount,
+                    minimum,
+                    rent,
+                    sponsor_fee_neiro,
+                    true,
+                )?;
+                simulate(rpc, &message, None).await?;
+                Ok(SwapQuote {
+                    owner,
+                    message,
+                    expires,
+                    created: Instant::now(),
+                    amount: swap_amount,
+                    expected,
+                    minimum,
+                    rent: 0,
+                    fee: 0,
+                    sponsor: Some(RescueSponsor {
+                        url: url.clone(),
+                        payer: sponsor_payer,
+                        fee_neiro: sponsor_fee_neiro,
+                    }),
+                })
+            }
+            .await;
+
+            match attempt {
+                Ok(quote) => return Ok(quote),
+                Err(err) => {
+                    last_err = err;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     pub async fn submit(&self, approval: ApprovedSwap) -> Result<SwapReceipt> {
         let _guard = self.lock.lock().await;
         let q = approval.0;
@@ -371,6 +767,53 @@ impl SwapService {
             height.saturating_add(5) < q.expires && q.seconds_remaining() > 0,
             "Quote expired. Request a fresh quote."
         );
+        if let Some(sponsor) = q.sponsor {
+            let expected_msg_bytes = q.message.serialize();
+            let partial_tx = self
+                .wallet
+                .partial(VersionedMessage::Legacy(q.message))
+                .await?;
+            let wire = TransactionUtil::encode_versioned_transaction(&partial_tx)?;
+            let http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .context("Cannot initialize HTTP client for gasless rescue submit")?;
+            let result = kora_rpc_call(
+                &http,
+                &sponsor.url,
+                "signAndSendTransaction",
+                json!({
+                    "transaction": wire,
+                    "signer_key": sponsor.payer.to_string(),
+                    "sig_verify": false,
+                }),
+            )
+            .await
+            .context("Peer operator failed to cosign and send the gasless rescue swap")?;
+            let sig_str = result
+                .get("signature")
+                .and_then(|v| v.as_str())
+                .context("Peer operator did not return a transaction signature")?;
+            let signature =
+                Signature::from_str(sig_str).context("Invalid signature from peer operator")?;
+            if let Some(signed_b64) = result.get("signed_transaction").and_then(|v| v.as_str()) {
+                if let Ok(signed_tx) = TransactionUtil::decode_b64_transaction(signed_b64) {
+                    ensure!(
+                        signed_tx.message.serialize() == expected_msg_bytes,
+                        "Peer operator returned an altered transaction."
+                    );
+                }
+            }
+            let receipt = SwapReceipt {
+                signature,
+                amount: q.amount,
+                minimum: q.minimum,
+                status: SwapStatus::Pending,
+                expiry: q.expires,
+            };
+            save_receipt(&self.journal, &receipt)?;
+            return Ok(receipt);
+        }
         let tx = self.wallet.single(VersionedMessage::Legacy(q.message)).await?;
         let mut receipt = SwapReceipt {
             signature: tx.signatures[0],
@@ -873,5 +1316,96 @@ mod tests {
         );
         assert_eq!(keys(close), vec![temp, owner, owner]);
         assert_eq!(close.data, vec![9]);
+    }
+
+    #[test]
+    fn rescue_swap_instructions_front_and_refund_exact_rent_and_fee_to_sponsor() {
+        let owner = Pubkey::new_unique();
+        let sponsor = Pubkey::new_unique();
+        let sponsor_payment = Pubkey::new_unique();
+        let fee_neiro = 4_224_191u64;
+        let (msg, temp) = draft_rescue(
+            owner,
+            sponsor,
+            sponsor_payment,
+            Hash::new_unique(),
+            "0123456789abcdef0123456789abcdef",
+            INPUT,
+            123,
+            RENT,
+            fee_neiro,
+            true,
+        )
+        .unwrap();
+        assert_eq!(msg.header.num_required_signatures, 2);
+        assert_eq!(msg.account_keys[0], sponsor);
+        assert_eq!(msg.account_keys[1], owner);
+        assert_eq!(msg.instructions.len(), 6);
+        let keys = |ix: &solana_sdk::message::compiled_instruction::CompiledInstruction| {
+            ix.accounts
+                .iter()
+                .map(|n| msg.account_keys[usize::from(*n)])
+                .collect::<Vec<_>>()
+        };
+        // ix 2: Raydium SwapBaseInV2
+        assert_eq!(
+            msg.account_keys[usize::from(msg.instructions[2].program_id_index)],
+            RAYDIUM
+        );
+        assert_eq!(msg.instructions[2].data[0], 16);
+        // ix 3: close WSOL temp -> owner
+        assert_eq!(keys(&msg.instructions[3]), vec![temp, owner, owner]);
+        // ix 4: SystemProgram::transfer exact rent from owner -> sponsor
+        assert_eq!(
+            msg.account_keys[usize::from(msg.instructions[4].program_id_index)],
+            solana_system_interface::program::id()
+        );
+        assert_eq!(keys(&msg.instructions[4]), vec![owner, sponsor]);
+        assert_eq!(&msg.instructions[4].data[4..12], &RENT.to_le_bytes());
+        // ix 5: SPL transfer_checked exact fee_neiro from owner NEIRO ATA -> sponsor payment NEIRO ATA
+        assert_eq!(
+            msg.account_keys[usize::from(msg.instructions[5].program_id_index)],
+            spl_token_interface::id()
+        );
+        assert_eq!(
+            keys(&msg.instructions[5]),
+            vec![
+                neiro_ata(&owner),
+                Pubkey::from_str(NEIRO_MINT).unwrap(),
+                neiro_ata(&sponsor_payment),
+                owner,
+            ]
+        );
+        assert_eq!(msg.instructions[5].data[0], 12); // TransferChecked tag
+        assert_eq!(&msg.instructions[5].data[1..9], &fee_neiro.to_le_bytes());
+        assert_eq!(msg.instructions[5].data[9], 6); // NEIRO decimals
+        // Refuse self-sponsorship
+        assert!(draft_rescue(
+            owner,
+            owner,
+            sponsor_payment,
+            Hash::new_unique(),
+            "0123456789abcdef0123456789abcdef",
+            INPUT,
+            123,
+            RENT,
+            fee_neiro,
+            true,
+        )
+        .is_err());
+        // Refuse abusive fee above cap
+        assert!(draft_rescue(
+            owner,
+            sponsor,
+            sponsor_payment,
+            Hash::new_unique(),
+            "0123456789abcdef0123456789abcdef",
+            INPUT,
+            123,
+            RENT,
+            MAX_RESCUE_FEE_NEIRO + 1,
+            true,
+        )
+        .is_err());
     }
 }

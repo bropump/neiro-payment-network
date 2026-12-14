@@ -48,6 +48,7 @@ pub(crate) trait OperatorSigning: Sync {
     fn address(&self) -> Pubkey;
     async fn proof(&self, bytes: &[u8]) -> Result<Signature>;
     async fn single(&self, message: VersionedMessage) -> Result<VersionedTransaction>;
+    async fn partial(&self, message: VersionedMessage) -> Result<VersionedTransaction>;
 }
 
 #[async_trait]
@@ -60,6 +61,21 @@ impl OperatorSigning for Keypair {
     }
     async fn single(&self, message: VersionedMessage) -> Result<VersionedTransaction> {
         Ok(VersionedTransaction::try_new(message, &[self])?)
+    }
+    async fn partial(&self, message: VersionedMessage) -> Result<VersionedTransaction> {
+        let num_sigs = message.header().num_required_signatures as usize;
+        let pos = message
+            .static_account_keys()
+            .iter()
+            .take(num_sigs)
+            .position(|k| *k == self.pubkey())
+            .ok_or_else(|| anyhow::anyhow!("Operator key not found in transaction signers"))?;
+        let mut signatures = vec![Signature::default(); num_sigs];
+        signatures[pos] = self.sign_message(&message.serialize());
+        Ok(VersionedTransaction {
+            signatures,
+            message,
+        })
     }
 }
 
@@ -91,6 +107,26 @@ impl OperatorSigning for OperatorSigner {
             message,
         };
         tx.signatures[0] = kora_lib::signer::sign_transaction_slot(signer, &tx).await?;
+        Ok(tx)
+    }
+    async fn partial(&self, message: VersionedMessage) -> Result<VersionedTransaction> {
+        let signer: &dyn solana_keychain::TransactionSigner = match self {
+            Self::Local(k) => return k.partial(message).await,
+            Self::GoogleCloud(s) => s.as_ref(),
+            Self::Privy(s) => s.as_ref(),
+        };
+        let num_sigs = message.header().num_required_signatures as usize;
+        let pos = message
+            .static_account_keys()
+            .iter()
+            .take(num_sigs)
+            .position(|k| *k == signer.pubkey())
+            .ok_or_else(|| anyhow::anyhow!("Operator key not found in transaction signers"))?;
+        let mut tx = VersionedTransaction {
+            signatures: vec![Signature::default(); num_sigs],
+            message,
+        };
+        tx.signatures[pos] = kora_lib::signer::sign_transaction_slot(signer, &tx).await?;
         Ok(tx)
     }
 }
