@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/npn-core",
+    "crates/npn-cli",
+]
+exclude = ["vendor/kora"]
+
+[workspace.package]
+version = "0.11.0"
+edition = "2021"
+license = "MIT"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+debug = 0
+strip = true
+lto = "thin"
+codegen-units = 1

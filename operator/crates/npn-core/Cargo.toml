@@ -1,0 +1,65 @@
+[package]
+name = "npn-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform shared Rust operator engine for NPN Kora (macOS, Linux, Windows, Android JNI)"
+
+[dependencies]
+google-cloud-kms-v1 = { version = "1.13", default-features = false }
+kora-lib = { path = "../../vendor/kora/crates/lib", features = ["npn-price-feed"] }
+anyhow = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+
+# Solana SDK (exact pins matching vendor/kora)
+solana-sdk = "=4.1.0"
+solana-keychain = { version = "=2.1.0-beta.2", default-features = false, features = ["sdk-v4", "memory", "privy", "gcp_kms"] }
+solana-account-decoder-client-types = { version = "=4.3.2", features = ["agave-unstable-api"] }
+solana-rpc-client = "=4.3.2"
+solana-commitment-config = "=3.1.1"
+solana-system-interface = { version = "2", features = ["bincode"] }
+spl-token-interface = "3"
+spl-associated-token-account-interface = "2"
+
+# Serialization & config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+toml_edit = "0.25"
+base64 = "0.22"
+bs58 = "0.5"
+bytes = "1"
+directories = "5"
+fs2 = "0.4"
+tempfile = "3"
+
+# Networking & WebSocket
+reqwest = { version = "0.13", features = ["json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+
+# Crypto, BIP-39 wallet, Argon2id + AES-256-GCM backup
+bip39 = { version = "2", features = ["rand"] }
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+argon2 = "0.5"
+aes-gcm = "0.10"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = ["Foundation", "Security_Credentials_UI", "Win32_System_WinRT", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+windows-future = "0.2"
+
+[dev-dependencies]
+google-cloud-auth = { version = "1.15", default-features = false }

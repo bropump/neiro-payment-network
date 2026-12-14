@@ -1,0 +1,533 @@
+use super::sign_bundle::{sign_bundle_transactions, SignBundleRequest};
+use crate::{
+    bundle::JitoBundleClient, plugin::PluginExecutionContext,
+    rpc_server::middleware_utils::default_sig_verify, KoraError,
+};
+use serde::{Deserialize, Serialize};
+use solana_client::nonblocking::rpc_client::RpcClient;
+use std::sync::Arc;
+
+#[cfg(not(test))]
+use crate::state::get_config;
+
+#[cfg(test)]
+use crate::tests::config_mock::mock_state::get_config;
+
+#[derive(Debug, Deserialize)]
+pub struct SignAndSendBundleRequest {
+    /// Array of base64-encoded transactions
+    pub transactions: Vec<String>,
+    /// Optional signer key to ensure consistency across related RPC calls
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_key: Option<String>,
+    /// Whether to verify signatures during simulation (defaults to false)
+    #[serde(default = "default_sig_verify")]
+    pub sig_verify: bool,
+    /// Optional user ID for usage tracking (required when pricing is free and usage tracking is enabled)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// Optional indices of transactions to sign (defaults to all if not specified)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_only_indices: Option<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SignAndSendBundleResponse {
+    /// Array of base64-encoded signed transactions
+    pub signed_transactions: Vec<String>,
+    /// Public key of the signer used (for client consistency)
+    pub signer_pubkey: String,
+    /// Jito bundle UUID
+    pub bundle_uuid: String,
+}
+
+pub async fn sign_and_send_bundle(
+    rpc_client: &Arc<RpcClient>,
+    request: SignAndSendBundleRequest,
+) -> Result<SignAndSendBundleResponse, KoraError> {
+    let SignAndSendBundleRequest {
+        transactions,
+        signer_key,
+        sig_verify,
+        user_id,
+        sign_only_indices,
+    } = request;
+    let config = &get_config()?;
+    let (signed_transactions, fee_payer) = sign_bundle_transactions(
+        rpc_client,
+        config,
+        SignBundleRequest { transactions, signer_key, sig_verify, user_id, sign_only_indices },
+        PluginExecutionContext::SignAndSendBundle,
+    )
+    .await?;
+
+    let jito_client = JitoBundleClient::new(&config.kora.bundle.jito);
+    let bundle_uuid = jito_client.send_bundle(&signed_transactions).await?;
+
+    Ok(SignAndSendBundleResponse {
+        signed_transactions,
+        signer_pubkey: fee_payer.to_string(),
+        bundle_uuid,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        fee::price::{PriceConfig, PriceModel},
+        tests::{
+            common::{setup_or_get_test_signer, setup_or_get_test_usage_limiter, RpcMockBuilder},
+            config_mock::{mock_state::setup_config_mock, ConfigMockBuilder},
+            transaction_mock::create_mock_encoded_transaction,
+        },
+        transaction::TransactionUtil,
+    };
+    use mockito::{Matcher, Server};
+    use serde_json::json;
+    use solana_message::{Message, VersionedMessage};
+    use solana_sdk::{
+        pubkey::Pubkey,
+        signature::{Keypair, Signature},
+        signer::Signer,
+    };
+    use solana_system_interface::instruction::transfer;
+    use solana_transaction::versioned::TransactionVersion;
+
+    fn transfer_with_sender_signature(
+        fee_payer: &Pubkey,
+        sender: &Keypair,
+        sender_signature: impl FnOnce(&[u8]) -> Signature,
+    ) -> String {
+        let ix = transfer(&sender.pubkey(), &Pubkey::new_unique(), 1_000_000_000);
+        let message = VersionedMessage::Legacy(Message::new(&[ix], Some(fee_payer)));
+        let mut transaction = TransactionUtil::new_unsigned_versioned_transaction(message);
+        transaction.signatures[1] = sender_signature(&transaction.message.serialize());
+        TransactionUtil::encode_versioned_transaction(&transaction).unwrap()
+    }
+
+    fn encoded_transfer_signed_by_sender(fee_payer: &Pubkey, sender: &Keypair) -> String {
+        transfer_with_sender_signature(fee_payer, sender, |message| sender.sign_message(message))
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_empty_bundle() {
+        let _m = ConfigMockBuilder::new().with_bundle_enabled(true).build_and_setup();
+        let _ = setup_or_get_test_signer();
+
+        let rpc_client = Arc::new(RpcMockBuilder::new().build());
+
+        let request = SignAndSendBundleRequest {
+            transactions: vec![],
+            signer_key: None,
+            sig_verify: true,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let result = sign_and_send_bundle(&rpc_client, request).await;
+
+        assert!(result.is_err(), "Should fail with empty bundle");
+        let err = result.unwrap_err();
+        assert!(matches!(err, KoraError::InvalidTransaction(_)));
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_disabled() {
+        let _m = ConfigMockBuilder::new().with_bundle_enabled(false).build_and_setup();
+        let _ = setup_or_get_test_signer();
+
+        let rpc_client = Arc::new(RpcMockBuilder::new().build());
+
+        let request = SignAndSendBundleRequest {
+            transactions: vec!["some_tx".to_string()],
+            signer_key: None,
+            sig_verify: true,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let result = sign_and_send_bundle(&rpc_client, request).await;
+
+        assert!(result.is_err(), "Should fail when bundles disabled");
+        let err = result.unwrap_err();
+        assert!(matches!(err, KoraError::JitoError(_)));
+        if let KoraError::JitoError(msg) = err {
+            assert!(msg.contains("not enabled"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_too_large() {
+        let _m = ConfigMockBuilder::new().with_bundle_enabled(true).build_and_setup();
+        let _ = setup_or_get_test_signer();
+
+        let rpc_client = Arc::new(RpcMockBuilder::new().build());
+
+        let request = SignAndSendBundleRequest {
+            transactions: vec!["tx".to_string(); 6],
+            signer_key: None,
+            sig_verify: true,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let result = sign_and_send_bundle(&rpc_client, request).await;
+
+        assert!(result.is_err(), "Should fail with too many transactions");
+        let err = result.unwrap_err();
+        assert!(matches!(err, KoraError::JitoError(_)));
+        if let KoraError::JitoError(msg) = err {
+            assert!(msg.contains("maximum size"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_invalid_signer_key() {
+        let _m = ConfigMockBuilder::new().with_bundle_enabled(true).build_and_setup();
+        let _ = setup_or_get_test_signer();
+
+        let rpc_client = Arc::new(RpcMockBuilder::new().build());
+
+        let request = SignAndSendBundleRequest {
+            transactions: vec!["some_tx".to_string()],
+            signer_key: Some("invalid_pubkey".to_string()),
+            sig_verify: true,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let result = sign_and_send_bundle(&rpc_client, request).await;
+
+        assert!(result.is_err(), "Should fail with invalid signer key");
+        let err = result.unwrap_err();
+        assert!(matches!(err, KoraError::ValidationError(_)));
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_sends_full_bundle_when_sign_only_indices_set() {
+        let mut server = Server::new_async().await;
+        let simulate_mock = server
+            .mock("POST", "/")
+            .match_header("content-type", "application/json")
+            .match_body(Matcher::PartialJson(json!({"method": "simulateBundle"})))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":123},"value":{"summary":"succeeded","transactionResults":[{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]},{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]},{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]}]}}}"#,
+            )
+            .create();
+        let mock = server
+            .mock("POST", "/api/v1/bundles")
+            .match_header("content-type", "application/json")
+            .match_body(Matcher::AllOf(vec![
+                Matcher::PartialJson(json!({"method": "sendBundle"})),
+                Matcher::Regex(
+                    r#""params":\[\[(?:"[^"]+",){2}"[^"]+"\],\{"encoding":"base64"\}\]"#
+                        .to_string(),
+                ),
+            ]))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"jsonrpc":"2.0","id":1,"result":"bundle-uuid-full-3"}"#)
+            .create();
+
+        let mut config = ConfigMockBuilder::new()
+            .with_bundle_enabled(true)
+            .with_usage_limit_enabled(false)
+            .with_max_allowed_lamports(1_000_000)
+            .build();
+        assert_eq!(config.validation.max_allowed_lamports, 1_000_000);
+        config.validation.price = PriceConfig { model: PriceModel::Free };
+        config.kora.bundle.jito.block_engine_url = server.url();
+        config.kora.bundle.jito.simulate_bundle_url = Some(server.url());
+        let _m = setup_config_mock(config);
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let signer_pubkey = setup_or_get_test_signer();
+        let rpc_client = Arc::new(
+            RpcMockBuilder::new()
+                .with_fee_estimate(5000)
+                .with_blockhash()
+                .with_simulation()
+                .build(),
+        );
+
+        // Build non-signed transactions (indices 0 and 2) with unique accounts
+        // that don't overlap with the signed transaction (index 1).
+        let make_non_signed_tx = || {
+            let payer = Pubkey::new_unique();
+            let ix = transfer(&payer, &Pubkey::new_unique(), 1000000000);
+            let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&payer)));
+            let transaction = TransactionUtil::new_unsigned_versioned_transaction(message);
+            TransactionUtil::encode_versioned_transaction(&transaction).unwrap()
+        };
+
+        // Signed transaction (index 1) uses the signer_pubkey as fee payer
+        let signed_encoded = encoded_transfer_signed_by_sender(&signer_pubkey, &Keypair::new());
+
+        let transactions = vec![make_non_signed_tx(), signed_encoded, make_non_signed_tx()];
+
+        let request = SignAndSendBundleRequest {
+            transactions,
+            signer_key: Some(signer_pubkey.to_string()),
+            sig_verify: true,
+            user_id: None,
+            sign_only_indices: Some(vec![1]),
+        };
+
+        let result = sign_and_send_bundle(&rpc_client, request).await;
+
+        assert!(
+            result.is_ok(),
+            "Expected full bundle to be sent to Jito, got error: {:?}",
+            result.as_ref().err()
+        );
+        simulate_mock.assert();
+        mock.assert();
+        let response = result.unwrap();
+        assert_eq!(response.bundle_uuid, "bundle-uuid-full-3");
+        assert_eq!(response.signed_transactions.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_rejects_sequential_outflow_violation() {
+        let mut server = Server::new_async().await;
+        let simulate_mock = server
+            .mock("POST", "/")
+            .match_header("content-type", "application/json")
+            .match_body(Matcher::PartialJson(json!({"method": "simulateBundle"})))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":123},"value":{"summary":"succeeded","transactionResults":[{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]},{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":2500000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]},{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]}]}}}"#,
+            )
+            .create();
+
+        let mut config = ConfigMockBuilder::new()
+            .with_bundle_enabled(true)
+            .with_usage_limit_enabled(false)
+            .with_max_allowed_lamports(1_000_000)
+            .build();
+        config.validation.price = PriceConfig { model: PriceModel::Free };
+        config.kora.bundle.jito.block_engine_url = server.url();
+        config.kora.bundle.jito.simulate_bundle_url = Some(server.url());
+        let _m = setup_config_mock(config);
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let signer_pubkey = setup_or_get_test_signer();
+        let rpc_client = Arc::new(
+            RpcMockBuilder::new()
+                .with_fee_estimate(5000)
+                .with_blockhash()
+                .with_simulation()
+                .build(),
+        );
+
+        let make_non_signed_tx = || {
+            let payer = Pubkey::new_unique();
+            let ix = transfer(&payer, &Pubkey::new_unique(), 1_000_000_000);
+            let message = VersionedMessage::Legacy(Message::new(&[ix], Some(&payer)));
+            let transaction = TransactionUtil::new_unsigned_versioned_transaction(message);
+            TransactionUtil::encode_versioned_transaction(&transaction).unwrap()
+        };
+
+        let signed_encoded = encoded_transfer_signed_by_sender(&signer_pubkey, &Keypair::new());
+
+        let transactions = vec![make_non_signed_tx(), signed_encoded, make_non_signed_tx()];
+        let request = SignAndSendBundleRequest {
+            transactions,
+            signer_key: Some(signer_pubkey.to_string()),
+            sig_verify: true,
+            user_id: None,
+            sign_only_indices: Some(vec![1]),
+        };
+
+        let result = sign_and_send_bundle(&rpc_client, request).await;
+
+        simulate_mock.assert();
+        assert!(result.is_err(), "Expected sequential outflow validation error");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("Total transfer amount"), "Unexpected error: {err}");
+        assert!(err.contains("exceeds maximum allowed"), "Unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_request_deserialization() {
+        let json = r#"{
+            "transactions": ["tx1", "tx2", "tx3"],
+            "signer_key": "11111111111111111111111111111111",
+            "sig_verify": false,
+            "user_id": "test-user-123"
+        }"#;
+        let request: SignAndSendBundleRequest = serde_json::from_str(json).unwrap();
+
+        assert_eq!(request.transactions.len(), 3);
+        assert_eq!(request.signer_key, Some("11111111111111111111111111111111".to_string()));
+        assert!(!request.sig_verify);
+        assert_eq!(request.user_id, Some("test-user-123".to_string()));
+        assert!(request.sign_only_indices.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_request_deserialization_with_sign_only_indices() {
+        let json = r#"{
+            "transactions": ["tx1", "tx2", "tx3"],
+            "signer_key": "11111111111111111111111111111111",
+            "sig_verify": false,
+            "sign_only_indices": [1, 2]
+        }"#;
+        let request: SignAndSendBundleRequest = serde_json::from_str(json).unwrap();
+
+        assert_eq!(request.transactions.len(), 3);
+        assert_eq!(request.signer_key, Some("11111111111111111111111111111111".to_string()));
+        assert!(!request.sig_verify);
+        assert_eq!(request.sign_only_indices, Some(vec![1, 2]));
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_sig_verify_default() {
+        // sig_verify defaults to false
+        let json = r#"{"transactions": ["tx1"]}"#;
+        let request: SignAndSendBundleRequest = serde_json::from_str(json).unwrap();
+
+        assert!(!request.sig_verify, "sig_verify should default to false");
+        assert!(request.signer_key.is_none());
+    }
+
+    #[test]
+    fn test_sign_and_send_bundle_response_serialization() {
+        let response = SignAndSendBundleResponse {
+            signed_transactions: vec!["signed_tx1".to_string(), "signed_tx2".to_string()],
+            signer_pubkey: "11111111111111111111111111111111".to_string(),
+            bundle_uuid: "bundle-uuid-12345".to_string(),
+        };
+
+        let json = serde_json::to_string(&response).unwrap();
+
+        assert!(json.contains("signed_transactions"));
+        assert!(json.contains("signer_pubkey"));
+        assert!(json.contains("bundle_uuid"));
+        assert!(json.contains("bundle-uuid-12345"));
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_rejects_outflow_violation_before_signing_when_sig_verify_false(
+    ) {
+        // When sig_verify = false (default), simulation runs BEFORE signing.
+        // A bundle with sequential outflow violation must be rejected without calling the signer.
+        let mut server = Server::new_async().await;
+        let simulate_mock = server
+            .mock("POST", "/")
+            .match_header("content-type", "application/json")
+            .match_body(Matcher::PartialJson(json!({"method": "simulateBundle"})))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":123},"value":{"summary":"succeeded","transactionResults":[{"err":null,"logs":["Program 11111111111111111111111111111111 invoke [1]"],"preExecutionAccounts":[{"lamports":2500000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}],"postExecutionAccounts":[{"lamports":1000000,"owner":"11111111111111111111111111111111","data":["","base64"],"executable":false,"rentEpoch":0}]}]}}}"#,
+            )
+            .create();
+
+        let mut config = ConfigMockBuilder::new()
+            .with_bundle_enabled(true)
+            .with_usage_limit_enabled(false)
+            .with_max_allowed_lamports(1_000_000)
+            .build();
+        config.validation.price = PriceConfig { model: PriceModel::Free };
+        config.kora.bundle.jito.block_engine_url = server.url();
+        config.kora.bundle.jito.simulate_bundle_url = Some(server.url());
+        let _m = setup_config_mock(config);
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let signer_pubkey = setup_or_get_test_signer();
+        let rpc_client = Arc::new(
+            RpcMockBuilder::new()
+                .with_fee_estimate(5000)
+                .with_blockhash()
+                .with_simulation()
+                .build(),
+        );
+
+        // Fee payer is signer_pubkey, but is NOT the transfer sender.
+        // process_bundle passes; the Jito simulation mock returns a large lamport drop
+        // for the fee payer account, which exceeds max_allowed_lamports.
+        let encoded = encoded_transfer_signed_by_sender(&signer_pubkey, &Keypair::new());
+
+        let request = SignAndSendBundleRequest {
+            transactions: vec![encoded],
+            signer_key: Some(signer_pubkey.to_string()),
+            sig_verify: false,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let result = sign_and_send_bundle(&rpc_client, request).await;
+
+        simulate_mock.assert();
+        assert!(result.is_err(), "Expected sequential outflow validation error");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("Total transfer amount"), "Unexpected error: {err}");
+        assert!(err.contains("exceeds maximum allowed"), "Unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_rejects_forged_co_signer_signature() {
+        let mut config = ConfigMockBuilder::new()
+            .with_bundle_enabled(true)
+            .with_usage_limit_enabled(false)
+            .build();
+        config.validation.price = PriceConfig { model: PriceModel::Free };
+        let _m = setup_config_mock(config);
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let signer_pubkey = setup_or_get_test_signer();
+        let rpc_client = Arc::new(
+            RpcMockBuilder::new()
+                .with_fee_estimate(5000)
+                .with_blockhash()
+                .with_simulation()
+                .build(),
+        );
+
+        let encoded = transfer_with_sender_signature(&signer_pubkey, &Keypair::new(), |_| {
+            Signature::from([0xA5; 64])
+        });
+        let request = SignAndSendBundleRequest {
+            transactions: vec![encoded],
+            signer_key: Some(signer_pubkey.to_string()),
+            sig_verify: false,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let err = sign_and_send_bundle(&rpc_client, request).await.unwrap_err().to_string();
+        assert!(err.contains("missing or has invalid required signatures"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_sign_and_send_bundle_rejects_disallowed_transaction_version() {
+        let _m = ConfigMockBuilder::new()
+            .with_bundle_enabled(true)
+            .with_allowed_transaction_versions(vec![TransactionVersion::Number(0)])
+            .build_and_setup();
+        let _ = setup_or_get_test_signer();
+        let _ = setup_or_get_test_usage_limiter().await;
+
+        let rpc_client = Arc::new(RpcMockBuilder::new().with_simulation().build());
+
+        let request = SignAndSendBundleRequest {
+            transactions: vec![create_mock_encoded_transaction()],
+            signer_key: None,
+            sig_verify: false,
+            user_id: None,
+            sign_only_indices: None,
+        };
+
+        let result = sign_and_send_bundle(&rpc_client, request).await;
+
+        assert_eq!(
+            result.unwrap_err(),
+            KoraError::InvalidTransaction("Transaction version is not allowed".to_string())
+        );
+    }
+}

@@ -1,0 +1,88 @@
+NPN Kora Docker 0.10.5
+Linux arm64 and amd64 | Software notices and source locations
+
+Operator and terminal
+---------------------
+
+NPN Kora 0.10.5 (npn-cli, npn-core and launch scripts)
+Copyright (c) 2026 NPN Kora contributors
+
+Kora 3.1.0, adapted for NPN
+Copyright (c) 2025 Solana Foundation
+https://github.com/solana-foundation/kora/tree/v3.1.0
+
+Solana Keychain 2.1.0-beta.2
+Copyright (c) 2026 Solana Foundation
+https://github.com/solana-foundation/solana-keychain/tree/68d840f82780764c7aac233f5203a82a806071f7
+
+Ratatui 0.29.0
+Copyright (c) 2016-2022 Florian Dehau
+Copyright (c) 2023-2024 The Ratatui Developers
+https://crates.io/crates/ratatui/0.29.0
+
+Crossterm 0.28.1
+Copyright (c) 2019 Timon
+https://crates.io/crates/crossterm/0.28.1
+
+MIT License for the components listed above
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Bundled dependencies
+--------------------
+
+The operator binary includes Rust libraries and their native dependencies.
+See third-party/RUST-NOTICES.txt for the 667 crates.io packages, source
+URLs, checksums, license texts and scope of the inventory. See
+third-party/RUST-STANDARD-LIBRARY.txt for Rust 1.98.0 notices. The original
+source for option-ext 0.2.0 is included in third-party/option-ext-0.2.0.crate.
+
+Components obtained by Docker during setup
+-----------------------------------------
+
+The operator ZIP contains a build recipe. Docker obtains the runtime
+images and system packages when you build the container locally.
+
+Redis 8.12.2, server and command-line client
+Copyright (c) 2006-Present, Redis Ltd. and Contributors
+All rights reserved.
+
+Upstream lists RSALv2, SSPLv1 and AGPLv3 as alternatives for Redis 8.
+Earlier contributions and individual dependencies have separate notices.
+https://github.com/redis/redis/blob/8.12.2/LICENSE.txt
+https://github.com/redis/redis/blob/8.12.2/REDISCONTRIBUTIONS.txt
+https://github.com/redis/redis/tree/8.12.2/deps
+
+The Dockerfile obtains Redis and its musl, OpenSSL and Zstandard runtime
+libraries from the official Alpine-based Redis image.
+redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+
+Original Redis archive and image build recipe
+https://github.com/redis/redis/releases/download/8.12.2/redis-full-8.12.2.tar.gz
+SHA-256 29541480b7c953f555e18f0405fa3444a4df60e0140fcbfb7064d151b528d29a
+https://github.com/redis/docker-library-redis/blob/ae96fe2ac06329a341cbb410ee722c05b4061566/alpine/Dockerfile
+https://gitlab.alpinelinux.org/alpine/aports
+
+Debian runtime
+The Dockerfile uses debian:bookworm-slim and installs system packages.
+Inside the resulting image, /var/lib/dpkg/status lists installed versions.
+See /usr/share/doc/<package>/copyright and /usr/share/common-licenses/
+for the package notices and shared license texts.
+https://sources.debian.org/
+https://snapshot.debian.org/

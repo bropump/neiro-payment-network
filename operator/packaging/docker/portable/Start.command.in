@@ -1,0 +1,162 @@
+#!/bin/sh
+# NPN Kora @VERSION@. Only the four checked files enter the build context.
+set -eu
+umask 077
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:"$HOME/.docker/bin"
+export PATH
+unset CDPATH ENV BASH_ENV
+platform='linux/@ARCH@'
+name=npn-operator
+volume=npn-operator-home
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+[ -t 0 ] && [ -t 1 ] || fail 'Open a terminal and run sh Start.command. For SSH, connect with ssh -t.'
+cd -P "$(dirname "$0")" || fail 'Extract the entire ZIP into one folder first.'
+printf 'NPN Kora @VERSION@ · Docker · %s\n' "$platform"
+docker_bin=$(command -v docker) || fail 'Install Docker Desktop on Mac or Windows, or Docker Engine with Buildx on Linux. See https://docs.docker.com/get-started/get-docker/'
+tmp=$(mktemp -d /tmp/npn-kora.XXXXXXXXXX) || fail 'Could not create a private build folder. Check free disk space.'
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$tmp/build" "$tmp/config" "$tmp/config/cli-plugins"
+
+# Ignore everything else in the extracted ZIP, including .env, .dockerignore
+# and unrelated private files. Hash the exact staged bytes, never host paths.
+[ -d runtime ] && [ ! -L runtime ] || fail 'Missing runtime folder. Extract a fresh copy of the complete ZIP.'
+stage() {
+    file=$1
+    [ -f "runtime/$file" ] && [ ! -L "runtime/$file" ] ||
+        fail "Missing or linked $file. Extract the entire ZIP again."
+    cat "runtime/$file" > "$tmp/build/$file" || fail "Could not read $file."
+    if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum < "$tmp/build/$file")
+    elif command -v shasum >/dev/null 2>&1; then sum=$(shasum -a 256 < "$tmp/build/$file")
+    else fail 'Install shasum or sha256sum to check the package.'
+    fi
+    [ "${sum%% *}" = "$2" ] || fail "$file failed its integrity check. Download and extract a fresh ZIP."
+}
+@STAGE@
+cd "$tmp"
+
+# Use the selected local Docker socket. Keep caller variables, proxy credentials,
+# Docker client config and remote builders out of the build and runtime.
+client() { env -i HOME="$HOME" PATH="$PATH" "$docker_bin" "$@"; }
+if [ -n "${DOCKER_HOST:-}" ] && [ -z "${DOCKER_CONTEXT:-}" ]; then
+    socket=$DOCKER_HOST
+else
+    context=${DOCKER_CONTEXT:-$(client context show)}
+    socket=$(client context inspect --format '{{.Endpoints.docker.Host}}' "$context" 2>/dev/null) ||
+        fail 'Cannot read this Docker context. Select a local Docker engine and retry.'
+fi
+case "$socket" in unix:///*) ;; *) fail 'Use a local Docker engine. For a server, run this package inside your SSH session.' ;; esac
+for plugin in /usr/local/bin/docker-buildx /opt/homebrew/bin/docker-buildx /Applications/Docker.app/Contents/Resources/cli-plugins/docker-buildx "$HOME/.docker/cli-plugins/docker-buildx"; do
+    if [ -x "$plugin" ]; then ln -s "$plugin" "$tmp/config/cli-plugins/docker-buildx"; break; fi
+done
+engine() {
+    env -i HOME="$HOME" PATH="$PATH" DOCKER_CONFIG="$tmp/config" DOCKER_HOST="$socket" \
+        DOCKER_BUILDKIT=1 BUILDX_NO_DEFAULT_ATTESTATIONS=1 TERM=xterm-256color "$docker_bin" "$@"
+}
+host=$(engine info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null) ||
+    fail 'Cannot reach Docker. Start Docker Desktop or Docker Engine. For WSL, enable Docker integration for this distribution.'
+case "$host" in linux/aarch64) host=linux/arm64 ;; linux/x86_64) host=linux/amd64 ;; esac
+[ "$host" = "$platform" ] || fail "Your Docker engine runs $host. Download that package instead of $platform."
+engine buildx version >/dev/null 2>&1 || fail 'Docker Buildx is missing. Update Docker Desktop or install docker-buildx-plugin for Docker Engine.'
+printf 'Checking local runtime · First launch downloads Debian and Redis. Later launches reuse Docker’s cache.\n'
+engine build --quiet --platform "$platform" --iidfile "$tmp/id" --metadata-file "$tmp/result.json" "$tmp/build" >/dev/null ||
+    fail 'Could not prepare the runtime. Check your internet connection, Docker Buildx and disk space, then reopen Start.command.'
+rm -rf "$tmp/build"
+
+# Containerd identifies the image by manifest. Classic engines use config.
+# Resolve only one of those two SHA-256 values from this build, never a tag.
+config=$(cat "$tmp/id")
+manifest=$(sed -n 's/^ *"containerimage.digest": *"\(sha256:[0-9a-f]*\)".*/\1/p' "$tmp/result.json")
+image=
+for digest in "$manifest" "$config"; do
+    hex=${digest#sha256:}
+    [ "$digest" != "$hex" ] && [ "${#hex}" = 64 ] || continue
+    case "$hex" in *[!0-9a-f]*) continue ;; esac
+    actual=$(engine image inspect -f '{{.Id}} {{.Os}}/{{.Architecture}}' "$digest" 2>/dev/null) || continue
+    if [ "$actual" = "$digest $platform" ]; then image=$digest; break; fi
+done
+[ -n "$image" ] || fail 'Could not verify the locally built image. Update Docker and try again.'
+
+base="$HOME/.npn-kora"
+[ ! -L "$base" ] || fail 'Use a trusted NPN installation folder.'
+mkdir -p "$base"
+# Wallet continuity guard. Keep this identical in the ZIP and the GitHub launcher.
+marker="$base/wallet-volume-v1"
+[ ! -L "$marker" ] || fail 'Wallet record is a symbolic link. Check your NPN installation.'
+volumes=$(engine volume ls --format '{{.Name}}') || fail 'Cannot check wallet storage. Check Docker and retry.'
+if ! printf '%s\n' "$volumes" | grep -Fxq "$volume"; then
+    [ ! -e "$marker" ] || fail "Wallet storage $volume is missing. Return to the original Docker engine or restore your backup. Nothing was created."
+    if [ -e "$base/docker-host" ] || [ -e "$base/release-arm64" ] || [ -e "$base/release-amd64" ]; then
+        printf 'Previous NPN install found, but %s is missing. Check the original Docker engine first.\n' "$volume" >&2
+        printf 'Press Return to stop. Only for a fresh setup, type new: ' >&2
+        IFS= read -r answer || exit 1
+        [ "$answer" = new ] || fail 'Stopped without creating a wallet volume.'
+    fi
+    token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    [ "${#token}" = 32 ] || fail 'Could not create a wallet volume identifier.'
+    engine volume create --label "app.neiropay.storage=$token" "$volume" >/dev/null || fail 'Could not create wallet storage.'
+fi
+host_id=$(engine info --format '{{.ID}}') || fail 'Cannot identify the Docker engine.'
+storage_id=$(engine volume inspect --format '{{.CreatedAt}} {{if .Labels}}{{index .Labels "app.neiropay.storage"}}{{end}}' "$volume") || fail 'Cannot inspect wallet storage.'
+[ -n "$host_id" ] && [ -n "$storage_id" ] || fail 'Cannot identify wallet storage.'
+identity="$host_id $volume $storage_id"
+if [ -e "$marker" ]; then
+    [ -f "$marker" ] && [ "$(cat "$marker")" = "$identity" ] ||
+        fail 'This Docker engine or wallet volume has changed. Check your original Docker installation before starting NPN.'
+else
+    ( set -C; printf '%s\n' "$identity" > "$marker" ) || fail 'Cannot save the wallet volume record.'
+fi
+# End wallet continuity guard.
+printf 'Wallet and settings stay in Docker volume %s. Keep it when updating.\n' "$volume"
+if id=$(engine container inspect -f '{{.Id}}' "$name" 2>/dev/null); then
+    inspect() { engine container inspect -f "$1" "$id"; }
+    case "$(inspect '{{.State.Status}}')" in
+        running) ;;
+        paused) fail "Container $name is paused. Resume it in Docker, then reopen Start.command." ;;
+        *) fail "An inactive container owns the name $name. Check it in Docker and rename it before retrying. Keep its wallet volume." ;;
+    esac
+    [ "$(inspect '{{.Image}}')" = "$image" ] ||
+        fail "Container $name uses another image. Quit the old operator with q before updating. Keep its wallet volume."
+    profile=$(inspect '{{index .Config.Labels "app.neiropay.launcher"}} {{.Config.Tty}} {{.Config.OpenStdin}} {{.Config.User}} {{.HostConfig.LogConfig.Type}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}} {{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}};{{end}} {{json .Config.Entrypoint}} {{json .Config.Cmd}}')
+    [ "$profile" = "v1 true true 10001:10001 none true false volume:$volume:/home/npn;"' ["/usr/bin/tini","--","/usr/local/bin/npn-with-redis"] ["--wallet-file","/home/npn/operator.npn-wallet","start"]' ] ||
+        fail "Container $name isn't this launcher's interactive operator. Return to its original window or rename it in Docker."
+    echo 'NPN is already running. Use the original window if open.'
+    printf 'Type reconnect to share that session, or press Return to leave it running: '
+    IFS= read -r answer || exit 0
+    [ "$answer" = reconnect ] || exit 0
+    echo 'Reconnecting. Ctrl-P then Ctrl-Q detaches.'
+    if ! engine attach --sig-proxy=false "$id"; then
+        [ "$(inspect '{{.State.Status}}')" = running ] || fail 'The operator session ended. Check Docker and reopen Start.command.'
+        echo 'Disconnected. NPN is still running in Docker.'
+    fi
+    exit 0
+fi
+busy=$(engine ps -q --filter "volume=$volume") || fail 'Cannot check the Docker wallet volume. Check docker info and retry.'
+[ -z "$busy" ] || fail "Another container is using $volume. Quit that operator before starting this one."
+echo 'First launch: have your private Solana mainnet RPC URL ready. Keep both wallet and installation passphrases safe.'
+echo 'Press q from the dashboard to quit.'
+# Pass only a supported language code, never the caller's full environment.
+locale_name=${LC_ALL:-${LC_MESSAGES:-${LANGUAGE:-${LANG:-}}}}
+if [ -z "$locale_name" ] && [ -x /usr/bin/defaults ]; then
+    locale_name=$(/usr/bin/defaults read -g AppleLocale 2>/dev/null || :)
+fi
+case "$locale_name" in
+    [zZ][hH][-_][hH][aA][nN][sS]*) locale_code=zh-Hans ;;
+    [zZ][hH][-_][hH][aA][nN][tT]*|[zZ][hH][-_][tT][wW]*|[zZ][hH][-_][hH][kK]*|[zZ][hH][-_][mM][oO]*) locale_code=zh-Hant ;;
+    [zZ][hH]|[zZ][hH][-_.:@]*) locale_code=zh-Hans ;;
+    [eE][sS]|[eE][sS][-_.:@]*) locale_code=es ;;
+    [fF][rR]|[fF][rR][-_.:@]*) locale_code=fr ;;
+    [jJ][aA]|[jJ][aA][-_.:@]*) locale_code=ja ;;
+    [iI][tT]|[iI][tT][-_.:@]*) locale_code=it ;;
+    [hH][iI]|[hH][iI][-_.:@]*) locale_code=hi ;;
+    [pP][tT]|[pP][tT][-_.:@]*) locale_code=pt-BR ;;
+    [dD][eE]|[dD][eE][-_.:@]*) locale_code=de ;;
+    [kK][oO]|[kK][oO][-_.:@]*) locale_code=ko ;;
+    *) locale_code=en ;;
+esac
+engine run --env "NPN_SYSTEM_LOCALE=$locale_code" --pull=never --rm -it --name "$name" --label app.neiropay.launcher=v1 --read-only --log-driver none \
+    --cap-drop ALL --security-opt no-new-privileges --ulimit core=0 \
+    --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+    --mount "type=volume,source=$volume,target=/home/npn" \
+    "$image" --wallet-file /home/npn/operator.npn-wallet start
+

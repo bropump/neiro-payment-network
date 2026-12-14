@@ -92,6 +92,25 @@ Tell me exactly what is still incomplete.
 
 **[Give AGENTS.md to your agent →](AGENTS.md)** It is the single operator setup procedure; the five steps above are your decisions.
 
+### Terminal & Docker operator (`operator/`)
+
+The consolidated Rust operator workspace lives in [`operator/`](operator/) (v0.11.0) and supports local wallets, Privy, and Google Cloud KMS signing, default NPN relay (`relay.neiropay.com`), custom HTTPS relays, and direct PublicServer HTTPS hosting. It ships with a built-in bounded in-process `memory://` TTL cache (no embedded Redis required; external Redis remains opt-in via `KORA_REDIS_URL`).
+
+```bash
+# Build locally from source
+cd operator && cargo build --release --locked -p npn-cli
+
+# Or run the multi-arch GHCR container image (linux/amd64, linux/arm64)
+docker run -it --rm --read-only --cap-drop=ALL \
+  -v npn-data:/data -v /tmp \
+  ghcr.io/bropump/npn-operator:latest start --daemon
+
+# Verify the keyless Sigstore/Cosign image signature
+cosign verify ghcr.io/bropump/npn-operator:latest \
+  --certificate-identity-regexp='^https://github\.com/bropump/neiro-payment-network/\.github/workflows/publish-operator-image\.yml@' \
+  --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
+```
+
 Keep the host online and replenish its SOL: receiving NEIRO does not automatically refill SOL. Failed onchain transactions can still cost network fees. Hosting, price changes and demand affect returns; a listing does not guarantee customers or profit.
 
 ## Give this to your agent

@@ -1,0 +1,19 @@
+[package]
+name = "kora-cli"
+version = "3.1.0"
+edition = "2021"
+description = "CLI for Kora gasless relayer"
+license = "MIT"
+readme = "../../README.md"
+
+[[bin]]
+name = "kora"
+path = "src/main.rs"
+
+[dependencies]
+kora-lib = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+dotenv = { workspace = true }
+tracing-subscriber = { workspace = true }
+log = { workspace = true }

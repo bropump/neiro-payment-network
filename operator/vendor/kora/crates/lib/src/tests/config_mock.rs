@@ -1,0 +1,421 @@
+use solana_transaction::versioned::TransactionVersion;
+
+use crate::{
+    bundle::{constant::JITO_MOCK_BLOCK_ENGINE_URL, JitoConfig},
+    config::{
+        default_allowed_transaction_versions, AuthConfig, BundleConfig, CacheConfig, Config,
+        EnabledMethods, FeePayerBalanceMetricsConfig, FeePayerPolicy, KoraConfig, LighthouseConfig,
+        MetricsConfig, PluginsConfig, ProgramsConfig, RpcFailoverConfig, SplTokenConfig,
+        Token2022Config, ValidationConfig, CORS_WILDCARD,
+    },
+    constant::DEFAULT_MAX_REQUEST_BODY_SIZE,
+    fee::price::{PriceConfig, PriceModel},
+    oracle::PriceSource,
+    usage_limit::UsageLimitConfig,
+};
+
+/// Mock state management for test isolation
+///
+/// This module provides mutex-based test isolation for config state.
+pub mod mock_state {
+    use super::*;
+    use once_cell::sync::Lazy;
+    use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+    static MOCK_CONFIG: Lazy<Arc<RwLock<Option<Config>>>> =
+        Lazy::new(|| Arc::new(RwLock::new(None)));
+
+    static MOCK_MTX: Mutex<()> = Mutex::new(());
+
+    /// Setup config mock with global state
+    /// Returns a lock guard that should be held for the duration of the test
+    pub fn setup_config_mock(config: Config) -> MutexGuard<'static, ()> {
+        let lock = MOCK_MTX.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut mock_config = MOCK_CONFIG.write().unwrap_or_else(|e| e.into_inner());
+        *mock_config = Some(config);
+        drop(mock_config);
+
+        lock
+    }
+
+    pub fn get_config() -> Result<Config, crate::KoraError> {
+        let mock_config = MOCK_CONFIG.read().unwrap_or_else(|e| e.into_inner());
+        match &*mock_config {
+            Some(config) => Ok(config.clone()),
+            None => Err(crate::KoraError::InternalServerError(
+                "Mock config not initialized".to_string(),
+            )),
+        }
+    }
+}
+
+/// Primary configuration builder for test mocks
+///
+/// Provides a fluent interface for building Config objects with sensible defaults.
+pub struct ConfigMockBuilder {
+    config: Config,
+}
+
+impl Default for ConfigMockBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConfigMockBuilder {
+    /// Create a new config mock builder with sensible defaults
+    pub fn new() -> Self {
+        Self {
+            config: Config {
+                validation: ValidationConfig {
+                    max_allowed_lamports: 1_000_000_000,
+                    max_priority_fee_lamports: None,
+                    max_signatures: 10,
+                    allowed_programs: ProgramsConfig::Allowlist(vec![
+                        "11111111111111111111111111111111".parse().unwrap(), // System Program
+                        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse().unwrap(), // Token Program
+                        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL".parse().unwrap(), // ATA Program
+                    ]),
+                    sponsor_only_programs: ProgramsConfig::default(),
+                    allowed_tokens: vec![
+                        "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU".parse().unwrap(), // USDC devnet
+                    ],
+                    allowed_spl_paid_tokens: SplTokenConfig::Allowlist(vec![
+                        "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU".parse().unwrap(), // USDC devnet
+                    ]),
+                    disallowed_accounts: vec![],
+                    price_source: PriceSource::Mock,
+                    fee_payer_policy: FeePayerPolicy::default(),
+                    price: PriceConfig::default(),
+                    token_2022: Token2022Config::default(),
+                    allow_durable_transactions: false,
+                    allowed_transaction_versions: default_allowed_transaction_versions(),
+                    max_price_staleness_slots: 0,
+                    require_one_of_programs: vec![],
+                    cross_cluster_check: false,
+                    cross_cluster_endpoints: vec![],
+                },
+                kora: KoraConfig {
+                    rate_limit: 100,
+                    global_rate_limit: None,
+                    cors_allow_origins: vec![CORS_WILDCARD.to_string()],
+                    max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
+                    enabled_methods: EnabledMethods::default(),
+                    auth: AuthConfig::default(),
+                    payment_address: None,
+                    cache: CacheConfig {
+                        url: Some("redis://localhost:6379".to_string()),
+                        enabled: true,
+                        default_ttl: 300,
+                        account_ttl: 60,
+                        price_ttl: 30,
+                    },
+                    usage_limit: UsageLimitConfig::default(),
+                    plugins: PluginsConfig::default(),
+                    bundle: BundleConfig {
+                        enabled: false,
+                        jito: JitoConfig {
+                            block_engine_url: JITO_MOCK_BLOCK_ENGINE_URL.to_string(),
+                            simulate_bundle_url: Some(JITO_MOCK_BLOCK_ENGINE_URL.to_string()),
+                        },
+                    },
+                    lighthouse: LighthouseConfig::default(),
+                    force_sig_verify: false,
+                    sign_timeout_seconds: 10,
+                    sign_max_retries: 2,
+                    rpc_failover: RpcFailoverConfig::default(),
+                },
+                metrics: MetricsConfig::default(),
+            },
+        }
+    }
+
+    pub fn build(self) -> Config {
+        self.config
+    }
+
+    pub fn with_validation(mut self, validation: ValidationConfig) -> Self {
+        self.config.validation = validation;
+        self
+    }
+
+    pub fn with_kora(mut self, kora: KoraConfig) -> Self {
+        self.config.kora = kora;
+        self
+    }
+
+    pub fn with_metrics(mut self, metrics: MetricsConfig) -> Self {
+        self.config.metrics = metrics;
+        self
+    }
+
+    pub fn with_cache_enabled(mut self, enabled: bool) -> Self {
+        self.config.kora.cache.enabled = enabled;
+        self
+    }
+
+    pub fn with_cache_url(mut self, url: Option<String>) -> Self {
+        self.config.kora.cache.url = url;
+        self
+    }
+
+    pub fn with_price_source(mut self, price_source: PriceSource) -> Self {
+        self.config.validation.price_source = price_source;
+        self
+    }
+
+    pub fn with_price_model(mut self, price_model: PriceModel) -> Self {
+        self.config.validation.price.model = price_model;
+        self
+    }
+
+    pub fn with_allowed_programs(mut self, programs: Vec<String>) -> Self {
+        self.config.validation.allowed_programs = ProgramsConfig::Allowlist(programs);
+        self
+    }
+
+    pub fn with_sponsor_only_programs(mut self, programs: ProgramsConfig) -> Self {
+        self.config.validation.sponsor_only_programs = programs;
+        self
+    }
+
+    pub fn with_require_one_of_programs(mut self, programs: Vec<String>) -> Self {
+        self.config.validation.require_one_of_programs = programs;
+        self
+    }
+
+    pub fn with_allowed_tokens(mut self, tokens: Vec<String>) -> Self {
+        self.config.validation.allowed_tokens = tokens;
+        self
+    }
+
+    pub fn with_allowed_spl_paid_tokens(mut self, spl_payment_config: SplTokenConfig) -> Self {
+        self.config.validation.allowed_spl_paid_tokens = spl_payment_config;
+        self
+    }
+
+    pub fn with_max_allowed_lamports(mut self, max_lamports: u64) -> Self {
+        self.config.validation.max_allowed_lamports = max_lamports;
+        self
+    }
+
+    pub fn with_max_priority_fee_lamports(mut self, max_priority_fee_lamports: u64) -> Self {
+        self.config.validation.max_priority_fee_lamports = Some(max_priority_fee_lamports);
+        self
+    }
+
+    pub fn with_max_signatures(mut self, max_signatures: u64) -> Self {
+        self.config.validation.max_signatures = max_signatures;
+        self
+    }
+
+    pub fn with_fee_payer_policy(mut self, policy: FeePayerPolicy) -> Self {
+        self.config.validation.fee_payer_policy = policy;
+        self
+    }
+
+    pub fn with_usage_limit_enabled(mut self, enabled: bool) -> Self {
+        self.config.kora.usage_limit.enabled = enabled;
+        self
+    }
+
+    pub fn with_usage_limit_cache_url(mut self, cache_url: Option<String>) -> Self {
+        self.config.kora.usage_limit.cache_url = cache_url;
+        self
+    }
+
+    pub fn with_usage_limit_fallback(mut self, fallback_if_unavailable: bool) -> Self {
+        self.config.kora.usage_limit.fallback_if_unavailable = fallback_if_unavailable;
+        self
+    }
+
+    pub fn with_disallowed_accounts(mut self, accounts: Vec<String>) -> Self {
+        self.config.validation.disallowed_accounts = accounts;
+        self
+    }
+
+    pub fn with_bundle_enabled(mut self, enabled: bool) -> Self {
+        self.config.kora.bundle.enabled = enabled;
+        self
+    }
+
+    pub fn with_blocked_token2022_mint_extensions(mut self, extensions: Vec<String>) -> Self {
+        self.config.validation.token_2022.blocked_mint_extensions = extensions;
+        let _ = self.config.validation.token_2022.initialize();
+        self
+    }
+
+    pub fn with_blocked_token2022_account_extensions(mut self, extensions: Vec<String>) -> Self {
+        self.config.validation.token_2022.blocked_account_extensions = extensions;
+        let _ = self.config.validation.token_2022.initialize();
+        self
+    }
+
+    pub fn with_allow_durable_transactions(mut self, allow: bool) -> Self {
+        self.config.validation.allow_durable_transactions = allow;
+        self
+    }
+
+    pub fn with_allowed_transaction_versions(mut self, versions: Vec<TransactionVersion>) -> Self {
+        self.config.validation.allowed_transaction_versions = versions;
+        self
+    }
+
+    /// Build and setup the config mock with mutex lock
+    /// Returns a lock guard that should be held for the duration of the test
+    pub fn build_and_setup(self) -> std::sync::MutexGuard<'static, ()> {
+        mock_state::setup_config_mock(self.config)
+    }
+}
+
+pub struct ValidationConfigBuilder {
+    config: ValidationConfig,
+}
+
+impl Default for ValidationConfigBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ValidationConfigBuilder {
+    pub fn new() -> Self {
+        Self {
+            config: ValidationConfig {
+                max_allowed_lamports: 1_000_000_000,
+                max_priority_fee_lamports: None,
+                max_signatures: 10,
+                allowed_programs: ProgramsConfig::Allowlist(vec![]),
+                sponsor_only_programs: ProgramsConfig::default(),
+                allowed_tokens: vec![],
+                allowed_spl_paid_tokens: SplTokenConfig::Allowlist(vec![]),
+                disallowed_accounts: vec![],
+                price_source: PriceSource::Mock,
+                fee_payer_policy: FeePayerPolicy::default(),
+                price: PriceConfig::default(),
+                token_2022: Token2022Config::default(),
+                allow_durable_transactions: false,
+                allowed_transaction_versions: default_allowed_transaction_versions(),
+                max_price_staleness_slots: 0,
+                require_one_of_programs: vec![],
+                cross_cluster_check: false,
+                cross_cluster_endpoints: vec![],
+            },
+        }
+    }
+
+    pub fn build(self) -> ValidationConfig {
+        self.config
+    }
+
+    pub fn with_allowed_programs(mut self, programs: Vec<String>) -> Self {
+        self.config.allowed_programs = ProgramsConfig::Allowlist(programs);
+        self
+    }
+
+    pub fn with_allowed_spl_paid_tokens(mut self, spl_payment_config: SplTokenConfig) -> Self {
+        self.config.allowed_spl_paid_tokens = spl_payment_config;
+        self
+    }
+
+    pub fn with_cross_cluster_check(mut self, enabled: bool) -> Self {
+        self.config.cross_cluster_check = enabled;
+        self
+    }
+
+    pub fn with_cross_cluster_endpoints(mut self, endpoints: Vec<String>) -> Self {
+        self.config.cross_cluster_endpoints = endpoints;
+        self
+    }
+}
+
+pub struct KoraConfigBuilder {
+    config: KoraConfig,
+}
+
+impl Default for KoraConfigBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KoraConfigBuilder {
+    pub fn new() -> Self {
+        Self {
+            config: KoraConfig {
+                rate_limit: 100,
+                global_rate_limit: None,
+                cors_allow_origins: vec![CORS_WILDCARD.to_string()],
+                max_request_body_size: DEFAULT_MAX_REQUEST_BODY_SIZE,
+                enabled_methods: EnabledMethods::default(),
+                auth: AuthConfig::default(),
+                payment_address: None,
+                cache: CacheConfig {
+                    url: Some("redis://localhost:6379".to_string()),
+                    enabled: true,
+                    default_ttl: 300,
+                    account_ttl: 60,
+                    price_ttl: 30,
+                },
+                usage_limit: UsageLimitConfig::default(),
+                plugins: PluginsConfig::default(),
+                bundle: BundleConfig::default(),
+                lighthouse: LighthouseConfig::default(),
+                force_sig_verify: false,
+                sign_timeout_seconds: 10,
+                sign_max_retries: 2,
+                rpc_failover: RpcFailoverConfig::default(),
+            },
+        }
+    }
+
+    pub fn build(self) -> KoraConfig {
+        self.config
+    }
+
+    pub fn with_cors_allow_origins(mut self, origins: Vec<String>) -> Self {
+        self.config.cors_allow_origins = origins;
+        self
+    }
+
+    pub fn with_global_rate_limit(mut self, limit: Option<u64>) -> Self {
+        self.config.global_rate_limit = limit;
+        self
+    }
+
+    pub fn with_enabled_methods(mut self, methods: EnabledMethods) -> Self {
+        self.config.enabled_methods = methods;
+        self
+    }
+}
+
+pub struct MetricsConfigBuilder {
+    config: MetricsConfig,
+}
+
+impl Default for MetricsConfigBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetricsConfigBuilder {
+    pub fn new() -> Self {
+        Self { config: MetricsConfig::default() }
+    }
+
+    pub fn build(self) -> MetricsConfig {
+        self.config
+    }
+
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.config.enabled = enabled;
+        self
+    }
+
+    pub fn with_fee_payer_balance(mut self, config: FeePayerBalanceMetricsConfig) -> Self {
+        self.config.fee_payer_balance = config;
+        self
+    }
+}

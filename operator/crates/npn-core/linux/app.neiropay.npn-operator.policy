@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Neiro Payment Network</vendor>
+  <action id="app.neiropay.npn-operator.recover">
+    <description>Access NPN operator wallet recovery</description>
+    <message>Authenticate to reveal recovery words or export your NPN operator wallet.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="app.neiropay.npn-operator.swap">
+    <description>Approve an NPN operator wallet swap</description>
+    <message>Authenticate to swap the reviewed NEIRO amount for SOL in your operator wallet.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+  <action id="app.neiropay.npn-operator.withdraw">
+    <description>Approve an NPN operator wallet withdrawal</description>
+    <message>Authenticate to withdraw the reviewed amount to the specified Solana wallet.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

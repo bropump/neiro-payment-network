@@ -1,0 +1,512 @@
+//! The same Kora TOML is used by the terminal editor, daemon and local Kora server.
+use crate::config::{
+    config_dir, ensure_secure_dir, write_secure_file, OperatorConfig, PricingConfig, NEIRO_MINT,
+};
+use anyhow::{anyhow, ensure, Context, Result};
+use kora_lib::{
+    config::SplTokenConfig, fee::price::PriceModel, validator::config_validator::ConfigValidator,
+    Config,
+};
+use solana_sdk::pubkey::Pubkey;
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
+use toml_edit::{value, DocumentMut, Item, Table, TableLike};
+
+const TEMPLATE: &str = include_str!("bunny.toml");
+const LISTING_ACCOUNT: &str = "${NPN_LISTING_ACCOUNT}";
+
+pub use kora_lib::config::ProgramsConfig;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SponsorshipPolicy {
+    pub programs: ProgramsConfig,
+    pub mints: Vec<String>,
+    pub max_signatures: u64,
+}
+
+impl Default for SponsorshipPolicy {
+    fn default() -> Self {
+        Self {
+            programs: ProgramsConfig::All,
+            mints: vec![NEIRO_MINT.into()],
+            max_signatures: 10,
+        }
+    }
+}
+
+pub fn path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("kora.toml"))
+}
+
+// The Docker entrypoint or KORA_REDIS_URL supplies an external Redis at runtime.
+// Never write credentials to disk; default installs use the built-in memory:// TTL cache.
+fn managed_cache(doc: &mut DocumentMut, managed_redis: bool) -> Result<()> {
+    let kora = doc.get_mut("kora").and_then(Item::as_table_like_mut).context("Missing [kora]")?;
+    let cache = kora.entry("cache").or_insert(Item::Table(Table::new()))
+        .as_table_like_mut().context("Invalid [kora.cache]")?;
+    match cache.get_mut("enabled") {
+        Some(flag) if flag.as_bool() == Some(false) => {
+            let decor = flag.as_value().unwrap().decor().clone();
+            *flag = value(true);
+            *flag.as_value_mut().unwrap().decor_mut() = decor;
+        }
+        None => { cache.insert("enabled", value(true)); }
+        _ => {}
+    }
+    cache.entry("default_ttl").or_insert(value(60));
+    cache.entry("account_ttl").or_insert(value(60));
+    cache.entry("price_ttl").or_insert(value(0));
+    if managed_redis {
+        let is_mem = cache.get("url").and_then(Item::as_str).is_none_or(|u| u.is_empty() || u.eq_ignore_ascii_case("memory://"));
+        if is_mem {
+            cache.insert("url", value("redis://127.0.0.1:6379"));
+        }
+    } else {
+        cache.entry("url").or_insert(value("memory://"));
+    }
+    Ok(())
+}
+
+pub fn ensure_file(path: &Path, legacy: &OperatorConfig) -> Result<()> {
+    let managed_redis = std::env::var_os("NPN_MANAGED_REDIS").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let external_redis = std::env::var_os("KORA_REDIS_URL").is_some_and(|v| !v.is_empty());
+    let managed = managed_redis || external_redis;
+    if managed { ensure!(!path.is_symlink(), "Use a regular file for kora.toml"); }
+    match fs::read_to_string(path) {
+        Ok(existing) => {
+            let mut updated = existing.clone();
+            if managed {
+                let mut doc = updated.parse::<DocumentMut>().map_err(|_| anyhow!("Invalid kora.toml"))?;
+                managed_cache(&mut doc, managed_redis)?;
+                updated = doc.to_string();
+            }
+            if updated != existing {
+                parse(&updated, Pubkey::new_from_array([1; 32]))?;
+                ensure!(
+                    fs::read_to_string(path)? == existing,
+                    "kora.toml changed during the upgrade; retry"
+                );
+                write_secure_file(path, updated.as_bytes())?;
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let dir = path.parent().context("Missing Kora policy directory")?;
+    ensure_secure_dir(dir)?;
+    let mut doc = bunny_policy()?;
+    if managed { managed_cache(&mut doc, managed_redis)?; }
+    let defaults = OperatorConfig::default();
+    let mut migrated = legacy.clone();
+    // Old terminals shipped a four-program template with a 0.0001 SOL default.
+    if migrated.max_allowed_lamports == 100_000 {
+        migrated.max_allowed_lamports = defaults.max_allowed_lamports;
+    }
+    patch_controls(&mut doc, &defaults, &migrated)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(doc.to_string().as_bytes())?;
+    temp.as_file().sync_all()?;
+    match temp.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error.into()),
+    }
+}
+
+fn bunny_policy() -> Result<DocumentMut> {
+    let mut doc: DocumentMut = TEMPLATE.parse()?;
+    // Bunny's template asks each operator to add its own listing to this array.
+    doc["validation"]["disallowed_accounts"]
+        .as_array_mut()
+        .context("Missing listing protection in bundled Bunny TOML")?
+        .push(LISTING_ACCOUNT);
+    // Keep metrics & idle balance polling disabled by default unless explicitly opted in.
+    doc["metrics"]["enabled"] = value(false);
+    doc["metrics"]["fee_payer_balance"]["enabled"] = value(false);
+    Ok(doc)
+}
+
+fn write_price(doc: &mut DocumentMut, model: &dyn TableLike) -> Result<()> {
+    let policy = doc["validation"]
+        .as_table_like_mut()
+        .context("Missing [validation]")?
+        .entry("price")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .context("Expected [validation.price]")?;
+    for field in ["type", "margin", "amount", "token", "strict"] {
+        if !model.contains_key(field) {
+            policy.remove(field);
+        }
+    }
+    for (field, incoming) in model.iter() {
+        let mut next = incoming.clone();
+        if let (Some(old), Some(new)) = (
+            policy.get(field).and_then(Item::as_value),
+            next.as_value_mut(),
+        ) {
+            *new.decor_mut() = old.decor().clone();
+        }
+        policy.insert(field, next);
+    }
+    Ok(())
+}
+
+fn parse(text: &str, record: Pubkey) -> Result<Config> {
+    let mut k: Config = toml::from_str(text).map_err(|e| {
+        let line = e.span().map(|s| {
+            text.as_bytes()[..s.start.min(text.len())]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count()
+                + 1
+        });
+        anyhow!(
+            "Invalid kora.toml{}; check the Kora field name, value and type",
+            line.map(|n| format!(" near line {n}")).unwrap_or_default()
+        )
+    })?;
+    ensure!(
+        k.validation.allowed_spl_paid_tokens == SplTokenConfig::Allowlist(vec![NEIRO_MINT.into()]),
+        "NPN requires allowed_spl_paid_tokens = [\"{NEIRO_MINT}\"]"
+    );
+    ensure!(
+        k.validation
+            .allowed_tokens
+            .iter()
+            .any(|mint| mint == NEIRO_MINT),
+        "Keep the NPN NEIRO mint {NEIRO_MINT} in allowed_tokens"
+    );
+    if let PriceModel::Fixed { token, .. } = &k.validation.price.model {
+        ensure!(
+            token == NEIRO_MINT,
+            "Fixed fees must use the NEIRO mint {NEIRO_MINT}"
+        );
+    }
+    for a in &mut k.validation.disallowed_accounts {
+        if a == LISTING_ACCOUNT {
+            *a = record.to_string();
+        }
+    }
+    k.validation
+        .token_2022
+        .initialize()
+        .map_err(|e| anyhow!("Invalid Token-2022 policy: {e}"))?;
+    let mut errors = Vec::new();
+    ConfigValidator::check_static(&k, &mut errors, &mut Vec::new());
+    ensure!(
+        errors.is_empty(),
+        "Invalid Kora policy: {}",
+        errors.join(". ")
+    );
+    Ok(k)
+}
+
+pub fn read(path: &Path, record: Pubkey) -> Result<Config> {
+    Ok(read_version(path, record)?.0)
+}
+
+pub(crate) fn read_version(path: &Path, record: Pubkey) -> Result<(Config, [u8; 32])> {
+    use sha2::{Digest, Sha256};
+    let text =
+        fs::read_to_string(path).with_context(|| format!("Could not read {}", path.display()))?;
+    let cfg = parse(&text, record).with_context(|| format!("Check {}", path.display()))?;
+    Ok((cfg, Sha256::digest(text.as_bytes()).into()))
+}
+
+pub fn sync_controls(operator: &mut OperatorConfig, k: &Config) -> Result<()> {
+    operator.sponsorship = SponsorshipPolicy {
+        programs: k.validation.allowed_programs.clone(),
+        mints: k.validation.allowed_tokens.clone(),
+        max_signatures: k.validation.max_signatures,
+    };
+    operator.pricing = match &k.validation.price.model {
+        PriceModel::Margin { margin } => PricingConfig::Margin {
+            markup_bps: (margin * 10_000.0).round() as u64,
+        },
+        PriceModel::Fixed { amount, strict, .. } => PricingConfig::Fixed {
+            amount_raw: *amount,
+            strict: *strict,
+        },
+        PriceModel::Free => PricingConfig::Free,
+    };
+    operator.max_allowed_lamports = k.validation.max_allowed_lamports;
+    operator.rate_limit = k.kora.rate_limit;
+    operator.policy_terms = Some((
+        serde_json::to_value(&k.validation.price)?,
+        serde_json::to_value(&k.validation.price_source)?,
+        k.kora.payment_address.clone(),
+    ));
+    Ok(())
+}
+
+fn patch_controls(
+    doc: &mut DocumentMut,
+    old: &OperatorConfig,
+    next: &OperatorConfig,
+) -> Result<()> {
+    if old.sponsorship.programs != next.sponsorship.programs {
+        doc["validation"]["allowed_programs"] = match &next.sponsorship.programs {
+            ProgramsConfig::All => value("All"),
+            ProgramsConfig::Allowlist(ids) => {
+                value(ids.iter().map(String::as_str).collect::<toml_edit::Array>())
+            }
+        };
+    }
+    if old.sponsorship.mints != next.sponsorship.mints {
+        doc["validation"]["allowed_tokens"] = value(
+            next.sponsorship
+                .mints
+                .iter()
+                .map(String::as_str)
+                .collect::<toml_edit::Array>(),
+        );
+    }
+    if old.sponsorship.max_signatures != next.sponsorship.max_signatures {
+        doc["validation"]["max_signatures"] =
+            value(i64::try_from(next.sponsorship.max_signatures)?);
+    }
+    if old.max_allowed_lamports != next.max_allowed_lamports {
+        doc["validation"]["max_allowed_lamports"] =
+            value(i64::try_from(next.max_allowed_lamports)?);
+    }
+    if old.rate_limit != next.rate_limit {
+        let k = doc["kora"].as_table_like_mut().context("Missing [kora]")?;
+        if k.get("global_rate_limit").and_then(Item::as_integer)
+            == k.get("rate_limit").and_then(Item::as_integer)
+        {
+            k.insert("global_rate_limit", value(i64::try_from(next.rate_limit)?));
+        }
+        k.insert("rate_limit", value(i64::try_from(next.rate_limit)?));
+    }
+    if old.pricing != next.pricing {
+        let mut p = Table::new();
+        match next.pricing {
+            PricingConfig::Margin { markup_bps } => {
+                p["type"] = value("margin");
+                p["margin"] = value(markup_bps as f64 / 10_000.0);
+            }
+            PricingConfig::Fixed { amount_raw, strict } => {
+                p["type"] = value("fixed");
+                p["amount"] = value(i64::try_from(amount_raw)?);
+                p["token"] = value(NEIRO_MINT);
+                p["strict"] = value(strict);
+            }
+            PricingConfig::Free => {
+                p["type"] = value("free");
+            }
+        }
+        write_price(doc, &p)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn update(
+    path: &Path,
+    active: &OperatorConfig,
+    next: &OperatorConfig,
+    record: Pubkey,
+) -> Result<()> {
+    let original = fs::read_to_string(path)?;
+    let on_disk = parse(&original, record)?;
+    let previous = &active.sponsorship;
+    let edit = &next.sponsorship;
+    let disk = &on_disk.validation;
+    ensure!(
+        (edit.programs == previous.programs || disk.allowed_programs == previous.programs)
+            && (edit.mints == previous.mints || disk.allowed_tokens == previous.mints)
+            && (edit.max_signatures == previous.max_signatures
+                || disk.max_signatures == previous.max_signatures),
+        "This setting changed in kora.toml. Reload the file before editing it here."
+    );
+    let mut doc: DocumentMut = original.parse()?;
+    patch_controls(&mut doc, active, next)?;
+    let output = doc.to_string();
+    parse(&output, record)?;
+    ensure!(
+        fs::read_to_string(path)? == original,
+        "kora.toml changed during the update. Reopen Settings and try again."
+    );
+    write_secure_file(path, output.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_feed_validates_before_wallet_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kora.toml");
+        let operator = OperatorConfig::default();
+        assert_eq!(operator.price_feed, crate::PriceFeed::Npn);
+        ensure_file(&file, &operator).unwrap();
+        read(&file, Pubkey::new_unique()).unwrap();
+    }
+
+    #[test]
+    fn sponsorship_controls_share_the_file_and_preserve_unrelated_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kora.toml");
+        let record = Pubkey::new_unique();
+        let mut active = OperatorConfig::default();
+        ensure_file(&file, &active).unwrap();
+        sync_controls(&mut active, &read(&file, record).unwrap()).unwrap();
+        let before: toml::Value = toml::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        let mut changed = active.clone();
+        let other = Pubkey::new_unique().to_string();
+        let token_program = spl_token_interface::id().to_string();
+        changed.sponsorship.programs = ProgramsConfig::Allowlist(vec![token_program.clone()]);
+        changed.sponsorship.mints.push(other.clone());
+        changed.sponsorship.max_signatures = 6;
+        update(&file, &active, &changed, record).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let mut expected = before;
+        expected["validation"]["allowed_programs"] = vec![token_program].into();
+        expected["validation"]["allowed_tokens"] = vec![NEIRO_MINT.to_owned(), other].into();
+        expected["validation"]["max_signatures"] = 6.into();
+        assert_eq!(toml::from_str::<toml::Value>(&text).unwrap(), expected);
+        sync_controls(&mut active, &read(&file, record).unwrap()).unwrap();
+        assert_eq!(active.sponsorship, changed.sponsorship);
+        changed.sponsorship.mints.clear();
+        assert!(update(&file, &active, &changed, record).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        fs::write(
+            &file,
+            text.replace("max_signatures = 6", "max_signatures = 8"),
+        )
+        .unwrap();
+        changed = active.clone();
+        changed.sponsorship.max_signatures = 12;
+        assert!(update(&file, &active, &changed, record).is_err());
+        assert_eq!(read(&file, record).unwrap().validation.max_signatures, 8);
+    }
+
+    #[test]
+    fn migration_and_ui_edits_use_one_operator_owned_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kora.toml");
+        let record = Pubkey::new_unique();
+        let legacy = OperatorConfig {
+            pricing: PricingConfig::Free,
+            max_allowed_lamports: 100_000,
+            ..Default::default()
+        };
+        ensure_file(&file, &legacy).unwrap();
+        let k = read(&file, record).unwrap();
+        assert!(k
+            .validation
+            .allowed_programs
+            .contains(&Pubkey::new_unique().to_string()));
+        assert_eq!(k.validation.max_allowed_lamports, 50_000_000);
+        assert_eq!(k.validation.max_price_staleness_slots, 150);
+        assert!(!k.metrics.enabled);
+        assert!(!k.metrics.fee_payer_balance.enabled);
+        assert!(matches!(k.validation.price.model, PriceModel::Free));
+        assert_eq!(k.validation.disallowed_accounts, [record.to_string()]);
+        let mut customized: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
+        customized["validation"]["max_signatures"] = value(7);
+        customized["kora"]["global_rate_limit"] = value(37);
+        let original = format!("{customized}\n# operator note\n");
+        fs::write(&file, &original).unwrap();
+        ensure_file(&file, &OperatorConfig::default()).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        let mut active = OperatorConfig::default();
+        sync_controls(&mut active, &read(&file, record).unwrap()).unwrap();
+        let mut changed = active.clone();
+        changed.rate_limit = 13;
+        update(&file, &active, &changed, record).unwrap();
+        let k = read(&file, record).unwrap();
+        assert_eq!(k.kora.rate_limit, 13);
+        assert_eq!(k.kora.global_rate_limit, Some(37));
+        assert_eq!(k.validation.max_signatures, 7);
+        assert!(fs::read_to_string(&file)
+            .unwrap()
+            .contains("# operator note"));
+    }
+
+    #[test]
+    fn fresh_policy_disables_metrics_and_preserves_operator_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kora.toml");
+        let record = Pubkey::new_unique();
+        ensure_file(&file, &OperatorConfig::default()).unwrap();
+        let k = read(&file, record).unwrap();
+        assert!(!k.metrics.enabled);
+        assert!(!k.metrics.fee_payer_balance.enabled);
+        assert_eq!(k.validation.max_price_staleness_slots, 150);
+        assert_eq!(k.validation.max_allowed_lamports, 50_000_000);
+        assert!(k.kora.cache.enabled);
+        assert_eq!(k.kora.cache.url.as_deref(), Some("memory://"));
+        assert_eq!(k.kora.cache.default_ttl, 60);
+        assert_eq!(k.kora.cache.account_ttl, 60);
+        assert_eq!(k.kora.cache.price_ttl, 0);
+
+        // Explicit operator opt-in is preserved on subsequent runs.
+        let mut doc: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
+        doc["metrics"]["enabled"] = value(true);
+        fs::write(&file, doc.to_string()).unwrap();
+        ensure_file(&file, &OperatorConfig::default()).unwrap();
+        let opted_in = read(&file, record).unwrap();
+        assert!(opted_in.metrics.enabled);
+    }
+
+    #[test]
+    fn payment_mint_is_pinned_independently_of_programs_and_supported_assets() {
+        let rec = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let original = format!("allowed_spl_paid_tokens = [\"{NEIRO_MINT}\"]");
+        for wrong in [
+            "[]".into(),
+            "\"All\"".into(),
+            format!("[\"{other}\"]"),
+            format!("[\"{NEIRO_MINT}\",\"{other}\"]"),
+        ] {
+            assert!(parse(
+                &TEMPLATE.replace(&original, &format!("allowed_spl_paid_tokens = {wrong}")),
+                rec
+            )
+            .is_err());
+        }
+        let mut supported = bunny_policy().unwrap();
+        let tokens = supported["validation"]["allowed_tokens"]
+            .as_array_mut()
+            .unwrap();
+        tokens.clear();
+        assert!(parse(&supported.to_string(), rec)
+            .err()
+            .expect("removing NEIRO must fail")
+            .to_string()
+            .contains("in allowed_tokens"));
+        supported["validation"]["allowed_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(other.to_string());
+        assert!(parse(&supported.to_string(), rec).is_err());
+        let mut doc = bunny_policy().unwrap();
+        let fixed: DocumentMut =
+            format!("[price]\ntype='fixed'\namount=32\ntoken='{other}'\nstrict=true")
+                .parse()
+                .unwrap();
+        write_price(&mut doc, fixed["price"].as_table_like().unwrap()).unwrap();
+        assert!(parse(&doc.to_string(), rec).is_err());
+        let mut custom = bunny_policy().unwrap();
+        custom["validation"]["allowed_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(other.to_string());
+        custom["validation"]["price"]["margin"] = value(0.123456);
+        let custom = custom.to_string();
+        let k = parse(&custom, rec).unwrap();
+        let mut cfg = OperatorConfig::default();
+        cfg.node_id = Some(rec);
+        sync_controls(&mut cfg, &k).unwrap();
+        let terms: serde_json::Value =
+            serde_json::from_slice(&crate::register::listing_terms_bytes(&cfg, &other).unwrap())
+                .unwrap();
+        assert_eq!(terms["price"]["margin"], 0.123456);
+    }
+}
