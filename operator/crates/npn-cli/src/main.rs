@@ -180,7 +180,7 @@ impl OwnerAuthorizer for CliOwnerAuthorizer {
                     reason,
                     self.portable_file.as_deref(),
                     is_tty,
-                    rpassword::prompt_password,
+                    |prompt| rpassword::prompt_password(prompt),
                     |prompt| {
                         let mut err = io::stderr();
                         write!(err, "{prompt}")?;

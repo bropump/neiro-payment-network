@@ -13,6 +13,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY vendor ./vendor
+COPY packaging ./packaging
 
 RUN cargo build --release --locked -p npn-cli \
  && strip /src/target/release/npn
