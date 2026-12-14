@@ -746,7 +746,9 @@ fn modal(a:&mut AppState,b:&EngineHandle,auth:&dyn OwnerAuthorizer,k:KeyCode)->R
             }
         }
         Modal::Join(quote) => {
-            if k == Enter && a.hit.has_action(Enter) && quote.shortfall(a.snapshot.sol_lamports) == 0 {
+            if k == Char('w') {
+                a.modal = Some(Modal::Swap(swap::SwapDialog::open(b)?));
+            } else if k == Enter && a.hit.has_action(Enter) && quote.shortfall(a.snapshot.sol_lamports) == 0 {
                 ensure!(a.snapshot.balances_known && a.snapshot.listing_quote == Some(*quote),
                     tr("The listing or cost changed. Review it again."));
                 b.send(EngineCommand::PublishReviewedListing(*quote))?;

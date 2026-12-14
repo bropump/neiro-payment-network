@@ -266,22 +266,37 @@ pub(super) fn render_onboarding_steps(frame: &mut Frame, area: Rect, app: &mut A
     frame.render_widget(border, card);
     let quote = app.snapshot.listing_quote;
     let missing = quote.map(|q| q.shortfall(app.snapshot.sol_lamports));
+    let has_neiro = app.snapshot.balances_known && app.snapshot.neiro_raw > 0;
+    let show_swap = missing.is_some_and(|raw| raw > 0) && has_neiro && inner.width >= 76;
     let title = match missing {
         Some(0) if app.snapshot.listing_exists => tr("Mainnet listing update"),
         Some(0) => tr("Ready to join"),
+        Some(_) if inner.width >= 76 => "Publish relay listing (refundable SOL deposit)",
         Some(_) => tr("Fund your operator"),
         None => tr("Check listing cost"),
     };
     let detail = match missing {
         Some(0) if app.snapshot.listing_exists => tr("Review your URL and fees before publishing.").to_owned(),
         Some(0) => tr("Your wallet covers the setup cost.").to_owned(),
+        Some(raw) if show_swap => format!(
+            "{} · swap NEIRO via NPN or deposit SOL",
+            localized!("{} SOL needed to list", format_sol(raw))
+        ),
         Some(raw) => localized!("{} SOL needed to list", format_sol(raw)),
         None => tr("Refresh to get the current cost.").to_owned(),
     };
+    let controls_width = if show_swap {
+        50
+    } else if missing.is_some_and(|raw| raw > 0) {
+        34
+    } else {
+        22
+    };
     let controls = if inner.width >= 64 {
-        let [summary, controls] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(if missing.is_some_and(|raw| raw > 0) { 34 } else { 22 })])
-            .spacing(1)
-            .areas(inner);
+        let [summary, controls] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(controls_width)])
+                .spacing(1)
+                .areas(inner);
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(format!(" {title}"), theme::strong()),
@@ -325,6 +340,35 @@ pub(super) fn render_onboarding_steps(frame: &mut Frame, area: Rect, app: &mut A
             },
             true,
         ),
+        Some(_) if show_swap => {
+            let [swap_btn, fund, review] = Layout::horizontal([Constraint::Fill(1); 3])
+                .spacing(1)
+                .areas(controls);
+            action(
+                frame,
+                swap_btn,
+                &mut app.hit,
+                KeyCode::Char('w').into(),
+                "[w] Swap NEIRO",
+                true,
+            );
+            action(
+                frame,
+                fund,
+                &mut app.hit,
+                KeyCode::Char('d').into(),
+                tr("[d] Fund wallet"),
+                false,
+            );
+            action(
+                frame,
+                review,
+                &mut app.hit,
+                KeyCode::Char('j').into(),
+                tr("[j] Review costs"),
+                false,
+            );
+        }
         Some(_) => {
             let [fund, review] = Layout::horizontal([Constraint::Fill(1); 2])
                 .spacing(1)
@@ -624,7 +668,21 @@ fn render_modal(
             let missing = quote.shortfall(snapshot.sol_lamports);
             let mut footer = vec![(KeyCode::Esc, tr("[Esc] Cancel"), false)];
             if missing > 0 {
-                panel.text(&localized!("Add {} SOL to continue.", format_sol(missing)), theme::amber_bold());
+                if snapshot.balances_known && snapshot.neiro_raw > 0 {
+                    panel.text(
+                        &format!(
+                            "Add {} SOL (refundable deposit) — swap NEIRO via NPN or deposit SOL.",
+                            format_sol(missing)
+                        ),
+                        theme::amber_bold(),
+                    );
+                    footer.push((KeyCode::Char('w'), "[w] Swap NEIRO", true));
+                } else {
+                    panel.text(
+                        &localized!("Add {} SOL to continue.", format_sol(missing)),
+                        theme::amber_bold(),
+                    );
+                }
             } else {
                 footer.push((KeyCode::Enter, tr("[Enter] Publish listing"), true));
             }
