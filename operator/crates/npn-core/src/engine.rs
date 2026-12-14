@@ -210,7 +210,7 @@ impl EngineHandle {
         if direct_tpu_enabled {
             let warm_confirmer = confirmer.clone();
             tokio::spawn(async move {
-                let _ = warm_confirmer.warm_up_tpu().await;
+                let _ = tokio::join!(warm_confirmer.warm_up_tpu(), warm_confirmer.warm_up_ws());
             });
         }
 

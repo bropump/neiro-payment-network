@@ -59,8 +59,8 @@ pub async fn sign_and_send_transaction(
     let signer = select_request_signer_with_signer_key(request.signer_key.as_deref())?;
 
     let sig_verify = request.sig_verify || config.kora.force_sig_verify;
-    let (resolved_res, prefetched_base_fee) = if !transaction.signatures.is_empty() {
-        let (r, f) = tokio::join!(
+    let (resolved_res, prefetched_base_fee, prefetched_token_accounts) = if !transaction.signatures.is_empty() {
+        let (r, f, accts) = tokio::join!(
             VersionedTransactionResolved::from_transaction(
                 &transaction,
                 config,
@@ -69,24 +69,36 @@ pub async fn sign_and_send_transaction(
                 None,
             ),
             crate::fee::fee::TransactionFeeUtil::get_estimate_fee(rpc_client, &transaction.message),
+            crate::token::token::TokenUtil::prefetch_static_spl_token_accounts(
+                config,
+                &transaction,
+                rpc_client,
+            ),
         );
-        (r, f.ok())
+        (r, f.ok(), accts)
     } else {
-        (
+        let (r, accts) = tokio::join!(
             VersionedTransactionResolved::from_transaction(
                 &transaction,
                 config,
                 rpc_client,
                 sig_verify,
                 None,
-            )
-            .await,
-            None,
-        )
+            ),
+            crate::token::token::TokenUtil::prefetch_static_spl_token_accounts(
+                config,
+                &transaction,
+                rpc_client,
+            ),
+        );
+        (r, None, accts)
     };
     let mut resolved_transaction = resolved_res?;
     if let Some(base_fee) = prefetched_base_fee {
         resolved_transaction.set_prefetched_base_fee(base_fee);
+    }
+    for (key, info) in prefetched_token_accounts {
+        resolved_transaction.cache_token_account(key, info);
     }
 
     let (signature, signed_transaction) = resolved_transaction

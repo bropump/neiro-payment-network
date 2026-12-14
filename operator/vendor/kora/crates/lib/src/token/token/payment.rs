@@ -163,6 +163,81 @@ impl TokenUtil {
         Ok(())
     }
 
+    /// Prefetch unique SPL token accounts referenced by top-level transfers of a non-ALT
+    /// transaction so `validate_token_payment` hits the in-request cache with 0 extra RPC
+    /// roundtrips while still fetching fresh on-chain state (`force_refresh = true`).
+    pub(crate) async fn prefetch_static_spl_token_accounts(
+        config: &Config,
+        transaction: &solana_sdk::transaction::VersionedTransaction,
+        rpc_client: &RpcClient,
+    ) -> Vec<((Pubkey, bool), Option<(Pubkey, Pubkey, bool, Option<Pubkey>)>)> {
+        if transaction
+            .message
+            .address_table_lookups()
+            .is_some_and(|lookups| !lookups.is_empty())
+        {
+            return Vec::new();
+        }
+        let static_keys = transaction.message.static_account_keys();
+        let Ok(outer_ixs) =
+            IxUtils::uncompile_instructions(transaction.message.instructions(), static_keys)
+        else {
+            return Vec::new();
+        };
+        let Ok(mut parsed) = IxUtils::parse_token_instruction_list(&outer_ixs) else {
+            return Vec::new();
+        };
+        let spl_transfers = parsed
+            .remove(&ParsedSPLInstructionType::SplTokenTransfer)
+            .unwrap_or_default();
+        let mut unique_accounts: Vec<(Pubkey, bool)> = Vec::new();
+        for instruction in &spl_transfers {
+            if let ParsedSPLInstructionData::SplTokenTransfer {
+                source_address,
+                destination_address,
+                is_2022,
+                ..
+            } = instruction
+            {
+                let src_key = (*source_address, *is_2022);
+                if !unique_accounts.contains(&src_key) {
+                    unique_accounts.push(src_key);
+                }
+                let dst_key = (*destination_address, *is_2022);
+                if !unique_accounts.contains(&dst_key) {
+                    unique_accounts.push(dst_key);
+                }
+            }
+        }
+        if unique_accounts.is_empty() {
+            return Vec::new();
+        }
+        futures::future::join_all(unique_accounts.into_iter().map(|(addr, is_2022)| {
+            let all_ixs = &outer_ixs;
+            async move {
+                let token_program: Box<dyn TokenInterface> = if is_2022 {
+                    Box::new(Token2022Program::new())
+                } else {
+                    Box::new(TokenProgram::new())
+                };
+                Self::resolve_token_account_owner_and_mint(
+                    config,
+                    rpc_client,
+                    token_program.as_ref(),
+                    &addr,
+                    all_ixs,
+                )
+                .await
+                .ok()
+                .map(|info| ((addr, is_2022), info))
+            }
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     pub(crate) async fn resolve_token_account_owner_and_mint(
         config: &Config,
         rpc_client: &RpcClient,

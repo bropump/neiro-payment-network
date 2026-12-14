@@ -33,9 +33,9 @@ pub const TPU_SEND_FANOUT: usize = 4;
 /// Number of leaders cached ahead by `WebsocketNodeAddressService`.
 pub const TPU_LOOKAHEAD_LEADERS: u8 = 6;
 /// Interval between direct QUIC rebroadcasts while waiting for confirmation.
-pub const TPU_REBROADCAST_INTERVAL: Duration = Duration::from_millis(400);
+pub const TPU_REBROADCAST_INTERVAL: Duration = Duration::from_millis(250);
 /// Wait window before automatically falling back to RPC `sendTransaction`.
-pub const TPU_RPC_FALLBACK_AFTER: Duration = Duration::from_millis(2_500);
+pub const TPU_RPC_FALLBACK_AFTER: Duration = Duration::from_millis(2_000);
 /// Max time to spend initializing the TPU client on-demand before falling back to RPC.
 const TPU_INIT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Minimum cooldown after a failed TPU init before retrying.

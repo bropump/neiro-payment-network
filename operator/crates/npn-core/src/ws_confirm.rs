@@ -23,7 +23,7 @@ use tokio_tungstenite::{
     },
 };
 
-const IDLE_CLOSE_SECS: u64 = 30;
+const IDLE_CLOSE_SECS: u64 = 180;
 const WS_CONNECT_TIMEOUT_SECS: u64 = 5;
 const WS_ACK_TIMEOUT_SECS: u64 = 4;
 
@@ -153,6 +153,16 @@ impl WsTransactionConfirmer {
             self.tpu.warm_up(&http_url, &ws).await
         } else {
             false
+        }
+    }
+    /// Pre-open the multiplexed confirmation WebSocket so the very first transaction
+    /// skips the TLS + WebSocket handshake latency.
+    pub async fn warm_up_ws(&self) {
+        let mut hub = self.hub.lock().await;
+        if !hub.sender.as_ref().is_some_and(|s| !s.is_closed()) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(run_ws_actor(hub.target.clone(), rx));
+            hub.sender = Some(tx);
         }
     }
     pub async fn tpu_stats(&self) -> crate::tpu_sender::TpuStatsSnapshot {
@@ -434,14 +444,12 @@ impl TransactionConfirmer for WsTransactionConfirmer {
         if let Some((http_url, ws_url)) = tpu_endpoints {
             if let Ok(wire_vec) = bincode::serialize(transaction) {
                 let wire = bytes::Bytes::from(wire_vec);
-                let (watch, tpu_sender) = tokio::join!(
-                    self.watch(sig, commitment),
-                    self.tpu.ensure_sender(&http_url, &ws_url),
-                );
-                if let Some(sender) = tpu_sender {
+                // Grab pre-warmed TPU sender first (instant RAM hit when warmed) and fire the
+                // QUIC packet to leaders IMMEDIATELY in parallel with WS signatureSubscribe —
+                // never delay sending to the leader waiting for a WebSocket ACK!
+                if let Some(sender) = self.tpu.ensure_sender(&http_url, &ws_url).await {
                     let send_time = Instant::now();
                     self.tpu.record_tpu_attempt();
-                    let initial_ok = crate::tpu_sender::send_wire(&sender, wire.clone()).await;
 
                     struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
                     impl Drop for AbortOnDrop {
@@ -452,14 +460,18 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                         }
                     }
 
+                    // Blast QUIC to leaders immediately at t=0ms and start rebroadcasting
+                    // BEFORE awaiting the WebSocket signatureSubscribe ACK.
+                    let initial_ok = crate::tpu_sender::send_wire(&sender, wire.clone()).await;
+
                     let _rebroadcast = if initial_ok {
                         let s = sender.clone();
                         let w = wire.clone();
                         let handle = tokio::spawn(async move {
                             let mut iv = tokio::time::interval(crate::tpu_sender::TPU_REBROADCAST_INTERVAL);
                             iv.tick().await;
-                            // Rebroadcast up to 30 times (~12s) until aborted on confirmation.
-                            for _ in 0..30 {
+                            // Rebroadcast up to 48 times (~12s) until aborted on confirmation.
+                            for _ in 0..48 {
                                 iv.tick().await;
                                 if !crate::tpu_sender::send_wire(&s, w.clone()).await {
                                     break;
@@ -470,6 +482,8 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                     } else {
                         AbortOnDrop(None)
                     };
+
+                    let watch = self.watch(sig, commitment).await;
 
                     if let Some(mut watch) = watch {
                         if let Some(outcome) = watch.ready() {
@@ -483,11 +497,13 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                                     return kora_outcome(sig, outcome);
                                 }
                             }
-                            if let Some(outcome) =
-                                watch.wait_for(crate::tpu_sender::TPU_RPC_FALLBACK_AFTER).await
-                            {
-                                self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
-                                return kora_outcome(sig, outcome);
+                            let remaining = crate::tpu_sender::TPU_RPC_FALLBACK_AFTER
+                                .saturating_sub(send_time.elapsed());
+                            if !remaining.is_zero() {
+                                if let Some(outcome) = watch.wait_for(remaining).await {
+                                    self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
+                                    return kora_outcome(sig, outcome);
+                                }
                             }
                         }
                         // 2.5s safety-net fallback to RPC sendTransaction if not confirmed yet.
