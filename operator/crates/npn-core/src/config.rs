@@ -48,6 +48,10 @@ impl Default for PricingConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OperatorConfig {
@@ -90,6 +94,10 @@ pub struct OperatorConfig {
     pub rate_limit: u64,
     /// Whether the user has completed a `.npn-wallet` backup or confirmed mnemonic backup.
     pub has_backup: bool,
+    /// Send signed transactions directly to upcoming leaders via QUIC (`tpu-client-next`)
+    /// with automatic RPC `sendTransaction` fallback after 2.5s.
+    #[serde(default = "default_true")]
+    pub direct_tpu: bool,
     /// Override app data directory (primarily for tests or portable/Docker deployments).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_dir_override: Option<PathBuf>,
@@ -114,6 +122,7 @@ impl Default for OperatorConfig {
             max_allowed_lamports: 50_000_000,
             rate_limit: 10,
             has_backup: false,
+            direct_tpu: true,
             data_dir_override: None,
         }
     }
@@ -135,6 +144,10 @@ impl fmt::Debug for OperatorConfig {
 }
 
 impl OperatorConfig {
+    pub fn effective_direct_tpu(&self) -> bool {
+        crate::tpu_sender::apply_env_override(self.direct_tpu)
+    }
+
     pub fn hosting_mode(&self) -> HostingMode {
         self.hosting.unwrap_or_else(|| {
             match self.relay_url.trim().trim_end_matches('/') {

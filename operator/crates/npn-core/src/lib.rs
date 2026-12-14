@@ -19,6 +19,7 @@ pub use prices::PriceFeed;
 pub mod register;
 pub mod relay;
 pub mod swap;
+pub mod tpu_sender;
 pub mod withdrawal;
 pub mod wallet;
 pub mod wallet_directory;
@@ -44,6 +45,7 @@ pub use wallet::{
     import_macos_legacy_operator, slip0010_derive_ed25519, EncryptedWalletBackup, OperatorWallet,
     SOLANA_DERIVATION_PATH,
 };
+pub use tpu_sender::{DirectTpuSender, TpuClusterProbe, TpuStatsSnapshot};
 pub use ws_confirm::{derive_ws_url, WsTarget, WsTransactionConfirmer};
 
 #[cfg(target_os="macos")]

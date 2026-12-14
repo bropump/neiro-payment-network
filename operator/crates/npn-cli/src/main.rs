@@ -32,6 +32,8 @@ enum Command {
     Kora { #[command(subcommand)] action: KoraAction },
     /// Configure and verify your own Solana mainnet HTTPS endpoint. Input is hidden.
     Rpc,
+    /// Manage or probe direct-to-leader QUIC transaction delivery (tpu-client-next).
+    Tpu { #[command(subcommand)] action: TpuAction },
     /// Choose a NEIRO/SOL price feed or run its read-only price check.
     Prices { #[command(subcommand)] action: PriceAction },
     /// Read confirmed mainnet balances and listing directly from the configured RPC.
@@ -60,6 +62,18 @@ enum KoraAction {
     Edit,
     /// Validate the file and verify the NEIRO payment mint.
     Check,
+}
+
+#[derive(Subcommand)]
+enum TpuAction {
+    /// Show Direct-to-TPU configuration and live landing stats.
+    Status,
+    /// Enable Direct-to-TPU QUIC delivery (with 2.5s automatic RPC fallback).
+    On,
+    /// Disable Direct-to-TPU and send all transactions via RPC sendTransaction.
+    Off,
+    /// Read-only probe of upcoming mainnet leaders' TPU QUIC reachability (0 SOL spent).
+    Probe,
 }
 
 #[derive(Subcommand)]
@@ -388,9 +402,19 @@ async fn configure_rpc(cfg: &mut OperatorConfig, portable: bool) -> Result<Optio
 }
 
 fn status_path() -> Result<PathBuf> { Ok(data_dir()?.join("operator-status.json")) }
-fn publish_status(b:&EngineHandle) -> Result<()> {
+async fn publish_status(b:&EngineHandle) -> Result<()> {
     let s=b.snapshot();
-    let value=serde_json::json!({"address":s.pubkey,"status":s.status,"listed":s.listed_on_chain,"relay":s.relay_url,"rpc":s.rpc_url,"priceFeed":s.price_feed});
+    let tpu=b.confirmer.tpu_stats().await;
+    let value=serde_json::json!({
+        "address":s.pubkey,
+        "status":s.status,
+        "listed":s.listed_on_chain,
+        "relay":s.relay_url,
+        "rpc":s.rpc_url,
+        "priceFeed":s.price_feed,
+        "directTpu":s.direct_tpu,
+        "tpuStats":tpu
+    });
     npn_core::config::write_secure_file(&status_path()?, &serde_json::to_vec_pretty(&value)?)
 }
 async fn shutdown_signal() -> Result<()> {
@@ -521,6 +545,56 @@ async fn main() -> Result<()> {
             let balance=npn_core::engine::read_balances(&config,address).await?;
             println!("Wallet {address}\n{:.9} SOL\n{:.6} NEIRO\nListing matches operator URL: {}",balance.sol_lamports as f64/1e9,balance.neiro_raw as f64/1e6,balance.listing_matches_url);
             return Ok(())
+        }
+        Some(Command::Tpu{action})=>{
+            let mut config=OperatorConfig::load()?;
+            match action {
+                TpuAction::On => {
+                    config.direct_tpu = true;
+                    config.save()?;
+                    println!("Direct-to-TPU enabled (QUIC fanout=4, 400ms rebroadcast, 2.5s automatic RPC fallback). Restart npn to apply.");
+                }
+                TpuAction::Off => {
+                    config.direct_tpu = false;
+                    config.save()?;
+                    println!("Direct-to-TPU disabled (using RPC sendTransaction). Restart npn to apply.");
+                }
+                TpuAction::Status => {
+                    println!(
+                        "Direct-to-TPU config: {} (effective: {}, env NPN_DIRECT_TPU={})",
+                        if config.direct_tpu { "on" } else { "off" },
+                        if config.effective_direct_tpu() { "on" } else { "off" },
+                        std::env::var("NPN_DIRECT_TPU").unwrap_or_else(|_| "unset".into()),
+                    );
+                    if let Ok(raw) = fs::read_to_string(status_path()?) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            if let Some(stats) = v.get("tpuStats") {
+                                println!("Live operator TPU stats: {}", serde_json::to_string_pretty(stats)?);
+                            }
+                        }
+                    }
+                }
+                TpuAction::Probe => {
+                    npn_core::ensure_rustls_crypto_provider();
+                    if !mounted_rpc(&mut config)? && config.rpc_is_encrypted() {
+                        config.unlock_rpc(installation_key(portable_profile(file))?.as_ref())?;
+                    }
+                    let http_url = config.effective_rpc_url()?;
+                    let ws_url = npn_core::derive_ws_url(&http_url)?;
+                    println!("Probing cluster TPU QUIC leaders via {}...", config.rpc_display_url());
+                    let probe = npn_core::tpu_sender::probe_cluster(&http_url, &ws_url).await?;
+                    println!(
+                        "Cluster QUIC nodes: {}\nNext {} unique leaders: {}/{} advertise tpu_quic\nQUIC pre-connect ready: {} ({} ms)",
+                        probe.total_quic_nodes,
+                        probe.lookahead_unique_leaders,
+                        probe.reachable_leaders,
+                        probe.lookahead_unique_leaders,
+                        probe.quic_ready,
+                        probe.warmup_ms,
+                    );
+                }
+            }
+            return Ok(());
         }
         Some(Command::Status)=>{
             let lock=run_lock()?;
@@ -658,14 +732,22 @@ async fn main() -> Result<()> {
     use solana_sdk::signature::Signer;
     cfg.node_id=Some(node_key.pubkey());
     let backend = EngineHandle::start_with_signer(cfg.clone(), signer, node_key).await?;
-    let mut events=backend.subscribe(); publish_status(&backend)?;
+    let mut events=backend.subscribe(); publish_status(&backend).await?;
     let status_backend=backend.clone();
     let status_task=tokio::spawn(async move {
-        loop { match events.recv().await {
-            Err(tokio::sync::broadcast::error::RecvError::Closed)=>break,
-            Ok(npn_core::EngineEvent::Snapshot(_))|Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{let _=publish_status(&status_backend);}
-            _=>{}
-        }}
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                ev = events.recv() => match ev {
+                    Err(tokio::sync::broadcast::error::RecvError::Closed)=>break,
+                    Ok(npn_core::EngineEvent::Snapshot(_))|Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{let _=publish_status(&status_backend).await;}
+                    _=>{}
+                },
+                _ = tick.tick() => {
+                    let _ = publish_status(&status_backend).await;
+                }
+            }
+        }
     });
     let outcome=if daemon {
         println!("Operator {}\nRelay {}",backend.snapshot().pubkey,backend.snapshot().relay_url);

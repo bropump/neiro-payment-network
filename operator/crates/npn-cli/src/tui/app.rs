@@ -454,6 +454,7 @@ impl AppState {
             ],
             uptime_secs: 7_425,
             has_backup: false,
+            direct_tpu: true,
             last_error: None,
         }
     }

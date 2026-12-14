@@ -103,6 +103,8 @@ pub struct EngineSnapshot {
     pub recent_activity: Vec<ActivityItem>,
     pub uptime_secs: u64,
     pub has_backup: bool,
+    #[serde(default)]
+    pub direct_tpu: bool,
     pub last_error: Option<String>,
 }
 
@@ -196,9 +198,21 @@ impl EngineHandle {
         let public_url = config.public_operator_url()?;
 
         let (rpc_client, ws_target) = build_rpc_stack(&config)?;
+        let effective_rpc_url = config.effective_rpc_url()?;
+        let direct_tpu_enabled = config.effective_direct_tpu();
 
-        let confirmer = Arc::new(WsTransactionConfirmer::new(ws_target.clone()));
+        let confirmer = Arc::new(WsTransactionConfirmer::with_direct_tpu(
+            ws_target.clone(),
+            Some(effective_rpc_url),
+            direct_tpu_enabled,
+        ));
         set_transaction_confirmer(confirmer.clone());
+        if direct_tpu_enabled {
+            let warm_confirmer = confirmer.clone();
+            tokio::spawn(async move {
+                let _ = warm_confirmer.warm_up_tpu().await;
+            });
+        }
 
         let api_key = format!("{:032x}", rand::random::<u128>());
         kora_cfg.kora.auth.api_keys.get_or_insert_with(Vec::new).push(api_key.clone());
@@ -246,6 +260,7 @@ impl EngineHandle {
             recent_activity: activity_store.recent(),
             uptime_secs: 0,
             has_backup: crate::wallet_directory::backup_status(&app_dir, payer, config.has_backup)?,
+            direct_tpu: direct_tpu_enabled,
             last_error: None,
         };
 
@@ -532,7 +547,14 @@ impl EngineHandle {
                                         active_rpc = rpc;
                                         accounts = TrackedAccounts::new(keys);
                                         feed = AccountFeed::start(ws_target.clone(), keys);
-                                        confirmer_bg.update_target(ws_target).await;
+                                        let next_http = active_config.effective_rpc_url().ok();
+                                        confirmer_bg.update_rpc(next_http, ws_target).await;
+                                        if active_config.effective_direct_tpu() {
+                                            let warm = confirmer_bg.clone();
+                                            tokio::spawn(async move {
+                                                let _ = warm.warm_up_tpu().await;
+                                            });
+                                        }
                                         payment_receipts=PaymentReceipts::default();
                                         for item in store.pending() { payment_receipts.enqueue(item,true); }
                                         {
@@ -641,6 +663,7 @@ impl EngineHandle {
             relay_bg.shutdown.store(true, Ordering::Relaxed);
             relay_bg.wake.notify_waiters();
             drop(transport);
+            confirmer_bg.shutdown_tpu().await;
             kora_handles.shutdown().await;
             {
                 let mut guard = state_bg.lock().unwrap();
