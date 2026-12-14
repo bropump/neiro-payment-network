@@ -70,6 +70,30 @@ fn managed_cache(doc: &mut DocumentMut, managed_redis: bool) -> Result<()> {
     Ok(())
 }
 
+fn migrate_legacy_cache(doc: &mut DocumentMut) {
+    let Some(cache) = doc
+        .get_mut("kora")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|k| k.get_mut("cache"))
+        .and_then(Item::as_table_like_mut)
+    else {
+        return;
+    };
+    let disabled = cache.get("enabled").and_then(Item::as_bool) == Some(false);
+    let legacy_url = cache.get("url").and_then(Item::as_str).is_none_or(|u| {
+        u.is_empty()
+            || u.eq_ignore_ascii_case("redis://localhost:6379")
+            || u.eq_ignore_ascii_case("redis://127.0.0.1:6379")
+    });
+    if disabled && legacy_url {
+        cache.insert("enabled", value(true));
+        cache.insert("url", value("memory://"));
+        cache.insert("default_ttl", value(60));
+        cache.insert("account_ttl", value(60));
+        cache.insert("price_ttl", value(0));
+    }
+}
+
 pub fn ensure_file(path: &Path, legacy: &OperatorConfig) -> Result<()> {
     let managed_redis = std::env::var_os("NPN_MANAGED_REDIS").as_deref() == Some(std::ffi::OsStr::new("1"));
     let external_redis = std::env::var_os("KORA_REDIS_URL").is_some_and(|v| !v.is_empty());
@@ -81,6 +105,9 @@ pub fn ensure_file(path: &Path, legacy: &OperatorConfig) -> Result<()> {
             if managed {
                 let mut doc = updated.parse::<DocumentMut>().map_err(|_| anyhow!("Invalid kora.toml"))?;
                 managed_cache(&mut doc, managed_redis)?;
+                updated = doc.to_string();
+            } else if let Ok(mut doc) = updated.parse::<DocumentMut>() {
+                migrate_legacy_cache(&mut doc);
                 updated = doc.to_string();
             }
             if updated != existing {
@@ -452,6 +479,16 @@ mod tests {
         ensure_file(&file, &OperatorConfig::default()).unwrap();
         let opted_in = read(&file, record).unwrap();
         assert!(opted_in.metrics.enabled);
+
+        // Legacy unconfigured Redis cache default migrates to in-process memory:// cache.
+        let mut legacy_doc: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
+        legacy_doc["kora"]["cache"]["enabled"] = value(false);
+        legacy_doc["kora"]["cache"]["url"] = value("redis://localhost:6379");
+        fs::write(&file, legacy_doc.to_string()).unwrap();
+        ensure_file(&file, &OperatorConfig::default()).unwrap();
+        let migrated = read(&file, record).unwrap();
+        assert!(migrated.kora.cache.enabled);
+        assert_eq!(migrated.kora.cache.url.as_deref(), Some("memory://"));
     }
 
     #[test]
