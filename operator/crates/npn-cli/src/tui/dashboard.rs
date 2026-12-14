@@ -22,7 +22,7 @@ pub(super) fn overview(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let setup = app.snapshot.balances_known && !app.snapshot.listed_on_chain;
     let roomy = area.width >= 76 && area.height >= 17;
     let tall = roomy && area.height >= 23;
-    let show_telemetry = tall && area.height >= 25;
+    let show_telemetry = roomy && area.height >= 20;
     let [onboard, totals, endpoint, telemetry, latency, _gap, activity] = Layout::vertical([
         Constraint::Length(if setup { 2 + u16::from(tall) } else { 0 }),
         Constraint::Length(if tall {
@@ -226,6 +226,7 @@ pub(super) fn metric(
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(theme::border_style())
+            .padding(Padding::horizontal(1))
             .style(theme::panel_style());
         let inner = block.inner(area);
         frame.render_widget(block, area);

@@ -169,7 +169,44 @@ pub async fn run_with_auth(
     };
     let mut next_release_check = std::time::Instant::now();
     let mut bracketed_paste = false;
+    let shutdown_signal = std::sync::Arc::new(AtomicBool::new(false));
+    {
+        let flag = shutdown_signal.clone();
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sigint = signal(SignalKind::interrupt()).ok();
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = async {
+                        if let Some(s) = sigint.as_mut() {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                    _ = async {
+                        if let Some(s) = sigterm.as_mut() {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+                flag.store(true, Ordering::Release);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+                flag.store(true, Ordering::Release);
+            }
+        });
+    }
     loop {
+        if shutdown_signal.load(Ordering::Acquire) {
+            break;
+        }
         if std::time::Instant::now() >= next_release_check {
             check_release(false);
             next_release_check = std::time::Instant::now() + Duration::from_secs(15 * 60);
