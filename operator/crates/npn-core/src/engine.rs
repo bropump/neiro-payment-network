@@ -339,9 +339,60 @@ impl EngineHandle {
             }
             let mut payment_receipts=PaymentReceipts::default();
             for item in store.pending() { payment_receipts.enqueue(item,true); }
+            let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(300));
+            heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let heartbeat_http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .ok();
+            let heartbeat_urls: Vec<String> = std::env::var("NPN_HEARTBEAT_URLS")
+                .ok()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|u| u.starts_with("https://"))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec!["https://neiro-cf-router-demo.optical.workers.dev/heartbeat".to_string()]
+                });
             loop {
                 payment_receipts.start(&active_rpc,payer,&confirmer_bg);
                 tokio::select! {
+                    _ = heartbeat_tick.tick() => {
+                        let should_ping = {
+                            let g = state_bg.lock().unwrap();
+                            g.listed_on_chain && g.status == EngineStatus::Running
+                        };
+                        if should_ping {
+                            if let Some(http) = heartbeat_http.clone() {
+                                let urls = heartbeat_urls.clone();
+                                let node_key = relay_bg.node_key.clone();
+                                tokio::spawn(async move {
+                                    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+                                    let ts = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(0);
+                                    let payer_s = payer.to_string();
+                                    let node_s = node_key.pubkey().to_string();
+                                    let msg = format!("npn-heartbeat-v1:{payer_s}:{node_s}:{ts}");
+                                    let sig = B64.encode(node_key.sign_message(msg.as_bytes()).as_ref());
+                                    let payload = serde_json::json!({
+                                        "payer": payer_s,
+                                        "nodeId": node_s,
+                                        "ts": ts,
+                                        "sig": sig,
+                                    });
+                                    for url in urls {
+                                        let _ = http.post(&url).json(&payload).send().await;
+                                    }
+                                });
+                            }
+                        }
+                    }
                     Some(completion) = history_jobs.join_next(), if !history_jobs.is_empty() => {
                         match completion {
                             Ok(Ok(report)) => {
