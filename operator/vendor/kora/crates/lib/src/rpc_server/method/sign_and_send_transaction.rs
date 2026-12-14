@@ -73,6 +73,7 @@ pub async fn sign_and_send_transaction(
                 config,
                 &transaction,
                 rpc_client,
+                false,
             ),
         );
         (r, f.ok(), accts)
@@ -89,6 +90,7 @@ pub async fn sign_and_send_transaction(
                 config,
                 &transaction,
                 rpc_client,
+                false,
             ),
         );
         (r, None, accts)

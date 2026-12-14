@@ -30,12 +30,14 @@ use tokio_util::sync::CancellationToken;
 
 /// Number of upcoming leaders targeted per TPU send (next ~1.6s of slots).
 pub const TPU_SEND_FANOUT: usize = 4;
-/// Number of leaders cached ahead by `WebsocketNodeAddressService`.
-pub const TPU_LOOKAHEAD_LEADERS: u8 = 6;
+/// Number of leaders cached ahead by `WebsocketNodeAddressService` (~3.2s of leaders).
+pub const TPU_LOOKAHEAD_LEADERS: u8 = 8;
 /// Interval between direct QUIC rebroadcasts while waiting for confirmation.
-pub const TPU_REBROADCAST_INTERVAL: Duration = Duration::from_millis(250);
+pub const TPU_REBROADCAST_INTERVAL: Duration = Duration::from_millis(200);
 /// Wait window before automatically falling back to RPC `sendTransaction`.
-pub const TPU_RPC_FALLBACK_AFTER: Duration = Duration::from_millis(2_000);
+pub const TPU_RPC_FALLBACK_AFTER: Duration = Duration::from_millis(1_500);
+/// Dual-rail confirmation check before triggering RPC fallback (prevents false fallbacks if WS lags).
+pub const TPU_STATUS_CHECK_AT: Duration = Duration::from_millis(1_200);
 /// Max time to spend initializing the TPU client on-demand before falling back to RPC.
 const TPU_INIT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Minimum cooldown after a failed TPU init before retrying.
@@ -200,6 +202,13 @@ impl DirectTpuSender {
 
     pub fn record_tpu_attempt(&self) {
         self.tpu_attempts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Trigger a clean background rebuild of the TPU QUIC client if sending failed
+    /// (e.g., after laptop sleep/wake or upstream WebSocket reset).
+    pub async fn reset_if_broken(&self, http_url: &str, ws_url: &str) {
+        self.shutdown().await;
+        let _ = self.warm_up(http_url, ws_url).await;
     }
 
     pub fn record_tpu_landed(&self, elapsed_ms: u64) {

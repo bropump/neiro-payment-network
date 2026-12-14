@@ -90,6 +90,7 @@ pub async fn estimate_transaction_fee(
                 config,
                 &transaction,
                 rpc_client,
+                true,
             ),
         );
         (r, Some(f?), accts)
@@ -106,6 +107,7 @@ pub async fn estimate_transaction_fee(
                 config,
                 &transaction,
                 rpc_client,
+                true,
             ),
         );
         (r, None, accts)

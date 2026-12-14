@@ -497,6 +497,20 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                                     return kora_outcome(sig, outcome);
                                 }
                             }
+                            let check_wait = crate::tpu_sender::TPU_STATUS_CHECK_AT
+                                .saturating_sub(send_time.elapsed());
+                            if !check_wait.is_zero() {
+                                if let Some(outcome) = watch.wait_for(check_wait).await {
+                                    self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
+                                    return kora_outcome(sig, outcome);
+                                }
+                            }
+                            // Dual-rail check at ~1.2s: if TPU already landed and WS lagged,
+                            // return immediately without wasting an RPC fallback send.
+                            if let Some(outcome) = known_outcome(rpc, sig, commitment).await {
+                                self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
+                                return kora_outcome(sig, outcome);
+                            }
                             let remaining = crate::tpu_sender::TPU_RPC_FALLBACK_AFTER
                                 .saturating_sub(send_time.elapsed());
                             if !remaining.is_zero() {
@@ -505,6 +519,13 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                                     return kora_outcome(sig, outcome);
                                 }
                             }
+                        } else {
+                            let tpu_heal = self.tpu.clone();
+                            let h = http_url.clone();
+                            let w = ws_url.clone();
+                            tokio::spawn(async move {
+                                tpu_heal.reset_if_broken(&h, &w).await;
+                            });
                         }
                         // 2.5s safety-net fallback to RPC sendTransaction if not confirmed yet.
                         self.tpu.record_rpc_fallback();

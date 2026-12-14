@@ -164,12 +164,15 @@ impl TokenUtil {
     }
 
     /// Prefetch unique SPL token accounts referenced by top-level transfers of a non-ALT
-    /// transaction so `validate_token_payment` hits the in-request cache with 0 extra RPC
-    /// roundtrips while still fetching fresh on-chain state (`force_refresh = true`).
+    /// transaction in ONE batched `getMultipleAccounts` RPC call (or 0 RPC calls on warm
+    /// read-only quotes when `use_cache == true` and accounts are in the in-process cache).
+    /// On `signAndSendTransaction`, `use_cache == false` forces a fresh on-chain batch read
+    /// so `close_authority` checks stay 100% fresh while cutting 3 RPC calls down to 1.
     pub(crate) async fn prefetch_static_spl_token_accounts(
         config: &Config,
         transaction: &solana_sdk::transaction::VersionedTransaction,
         rpc_client: &RpcClient,
+        use_cache: bool,
     ) -> Vec<((Pubkey, bool), Option<(Pubkey, Pubkey, bool, Option<Pubkey>)>)> {
         if transaction
             .message
@@ -212,7 +215,86 @@ impl TokenUtil {
         if unique_accounts.is_empty() {
             return Vec::new();
         }
-        futures::future::join_all(unique_accounts.into_iter().map(|(addr, is_2022)| {
+
+        // Fast path for read-only quotes: check in-process cache first so warm quotes
+        // make 0 token-account RPC calls.
+        let mut results: Vec<((Pubkey, bool), Option<(Pubkey, Pubkey, bool, Option<Pubkey>)>)> =
+            Vec::with_capacity(unique_accounts.len());
+        let mut missing: Vec<(Pubkey, bool)> = Vec::new();
+
+        if use_cache && config.kora.cache.enabled {
+            for (addr, is_2022) in unique_accounts {
+                match CacheUtil::get_account(config, rpc_client, &addr, false).await {
+                    Ok(account) => {
+                        let token_program: Box<dyn TokenInterface> = if is_2022 {
+                            Box::new(Token2022Program::new())
+                        } else {
+                            Box::new(TokenProgram::new())
+                        };
+                        if let Ok(token_state) = token_program.unpack_token_account(&account.data) {
+                            results.push((
+                                (addr, is_2022),
+                                Some((
+                                    token_state.owner(),
+                                    token_state.mint(),
+                                    true,
+                                    token_state.close_authority(),
+                                )),
+                            ));
+                        }
+                    }
+                    Err(KoraError::AccountNotFound(_)) => {
+                        let created = Self::find_ata_creation_for_destination(&outer_ixs, &addr)
+                            .map(|(wallet_owner, ata_mint)| (wallet_owner, ata_mint, false, None));
+                        results.push(((addr, is_2022), created));
+                    }
+                    Err(_) => missing.push((addr, is_2022)),
+                }
+            }
+            if missing.is_empty() {
+                return results;
+            }
+        } else {
+            missing = unique_accounts;
+        }
+
+        // Single batched getMultipleAccounts RPC call for all missing/fresh accounts (1 RPC instead of N!).
+        let pubkeys: Vec<Pubkey> = missing.iter().map(|(a, _)| *a).collect();
+        if let Ok(accounts) = rpc_client.get_multiple_accounts(&pubkeys).await {
+            if accounts.len() == missing.len() {
+                for ((addr, is_2022), acc_opt) in missing.into_iter().zip(accounts) {
+                    match acc_opt {
+                        Some(account) => {
+                            let token_program: Box<dyn TokenInterface> = if is_2022 {
+                                Box::new(Token2022Program::new())
+                            } else {
+                                Box::new(TokenProgram::new())
+                            };
+                            if let Ok(token_state) = token_program.unpack_token_account(&account.data) {
+                                results.push((
+                                    (addr, is_2022),
+                                    Some((
+                                        token_state.owner(),
+                                        token_state.mint(),
+                                        true,
+                                        token_state.close_authority(),
+                                    )),
+                                ));
+                            }
+                        }
+                        None => {
+                            let created = Self::find_ata_creation_for_destination(&outer_ixs, &addr)
+                                .map(|(wallet_owner, ata_mint)| (wallet_owner, ata_mint, false, None));
+                            results.push(((addr, is_2022), created));
+                        }
+                    }
+                }
+                return results;
+            }
+        }
+
+        // Fallback for unit-test mock RPCs that only mock getAccountInfo.
+        let fallback = futures::future::join_all(missing.into_iter().map(|(addr, is_2022)| {
             let all_ixs = &outer_ixs;
             async move {
                 let token_program: Box<dyn TokenInterface> = if is_2022 {
@@ -232,10 +314,9 @@ impl TokenUtil {
                 .map(|info| ((addr, is_2022), info))
             }
         }))
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+        .await;
+        results.extend(fallback.into_iter().flatten());
+        results
     }
 
     pub(crate) async fn resolve_token_account_owner_and_mint(
