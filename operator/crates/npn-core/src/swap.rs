@@ -519,13 +519,16 @@ impl SwapService {
             neiro_balance >= amount,
             "Amount exceeds your NEIRO balance."
         );
-        let (sol_balance, rent, (block, expires)) = tokio::try_join!(
+        let (sol_balance, rent, account_rent, (block, expires)) = tokio::try_join!(
             rpc.get_balance_with_commitment(&owner, CommitmentConfig::confirmed()),
             rpc.get_minimum_balance_for_rent_exemption(165),
+            rpc.get_minimum_balance_for_rent_exemption(0),
             rpc.get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
         )
         .context("Cannot get current swap terms")?;
-        let min_sol = rent.saturating_add(10_000);
+        // Self-paid preview temporarily holds `rent` in the WSOL account while keeping the
+        // owner system account at or above its own 0-byte rent-exempt minimum (`account_rent`).
+        let min_sol = rent.saturating_add(account_rent).saturating_add(10_000);
         let seed = format!("{:032x}", rand::random::<u128>());
         if sol_balance.value < min_sol {
             return self
@@ -1067,7 +1070,13 @@ mod tests {
                         false,
                     ))
                 }
-                RpcRequest::GetMinimumBalanceForRentExemption => json!(RENT),
+                RpcRequest::GetMinimumBalanceForRentExemption => {
+                    if params[0] == json!(0) {
+                        json!(890_880)
+                    } else {
+                        json!(RENT)
+                    }
+                }
                 RpcRequest::GetLatestBlockhash => context(
                     json!({"blockhash":Hash::new_unique().to_string(),"lastValidBlockHeight":100}),
                 ),
