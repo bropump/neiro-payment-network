@@ -345,6 +345,7 @@ impl EngineHandle {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .ok();
+            // Opt-in signed node heartbeats (disabled by default so home operators never leak IP to external routers).
             let heartbeat_urls: Vec<String> = std::env::var("NPN_HEARTBEAT_URLS")
                 .ok()
                 .map(|raw| {
@@ -354,10 +355,7 @@ impl EngineHandle {
                         .map(str::to_string)
                         .collect()
                 })
-                .filter(|v: &Vec<String>| !v.is_empty())
-                .unwrap_or_else(|| {
-                    vec!["https://neiro-cf-router-demo.optical.workers.dev/heartbeat".to_string()]
-                });
+                .unwrap_or_default();
             loop {
                 payment_receipts.start(&active_rpc,payer,&confirmer_bg);
                 tokio::select! {
