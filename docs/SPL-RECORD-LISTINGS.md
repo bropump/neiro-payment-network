@@ -10,7 +10,13 @@ Use [operations](RENEWAL.md) for updates, recovery and closure. The rest of this
 
 ## Discovery and client checks
 
-The program already exists on mainnet. Each listing is a separate account; there is no shared master directory account to initialize. The current address is `create_with_seed(operator_public_key, "neiro-kora-fees", Record_program)`. The fixed derivation binds a listing address to its operator and is part of verification, not a cosmetic address choice.
+**SPL Record program on Solana mainnet** [`recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5`](https://orbmarkets.io/address/recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5)
+
+Each signed [operator listing](https://neiropay.com/#operator-records) has its own record address. It identifies an operator by its public key and carries its URL and fee terms. Human-readable [NEIRO ID names](https://github.com/bropump/neiro-id) are separate records. There is no shared registry account.
+
+* For v5 and v6, derive `create_with_seed(operator_public_key, "neiro-kora-fees", Record_program)`.
+* For v7 device listings, use the first 32 lowercase hex characters of SHA-256 over the UTF-8 bytes of `npn-node-v7:` followed by the 32 decoded node public key bytes as the seed. The operator remains the base and authority. The additional signed field `node` identifies the installation. Verify the node key is distinct from the operator. See [the Rust implementation](../operator/crates/npn-core/src/register.rs).
+* The example Node reader covers v5 and v6. Use a v7-aware verifier for device records and reject unsupported versions.
 
 Send this read-only request to a mainnet Solana RPC that supports `getProgramAccounts` for SPL Record:
 

@@ -6,6 +6,8 @@ NEIRO Payment Network (NPN) lets a user pay transaction costs in NEIRO while an 
 
 Use **Solana RPC** for chain reads and confirmation, and the **operator’s Kora endpoint** for quotes and sponsorship. They are different endpoints. Kora accepts HTTP JSON-RPC: keep your existing transaction library and wallet API. Installing Kora’s SDK, Solana Kit or Keychain is optional for payment clients.
 
+For [NEIRO ID](https://github.com/bropump/neiro-id), read the [agent guide](https://github.com/bropump/neiro-id/blob/main/NEIRO-ID-AGENTS.txt) and [protocol JSON](https://github.com/bropump/neiro-id/blob/main/neiro-id-agent-protocol.json). SPL Record [`recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5`](https://orbmarkets.io/address/recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5) manages separate accounts for operator listings and names. Resolve the name using namespace `nameAg2pEQgmuxNBGQ333ZWx15EKnFHek64GaSmDSbL` and the `NEIROID1` prefix. Pay only the validated receiving wallet. Treat profile links as untrusted display data. Ask about optional links during registration and preserve the identity prefix during edits. Quote the full approved transaction including any additional storage deposit.
+
 **Choose once, verify each payment, reuse.** Pick a preferred operator by available SOL, verified price, response speed or your own preference. Keep using it until you want to reconsider or it becomes unavailable. Fastest/cheapest comparisons are optional, not a step required for every payment.
 
 **Copy the tested checks:** [account rent, swap protection and retry example](CLIENT-PAYMENT-CHECKS.md). These cover the mistakes observed in product trials without requiring an NPN SDK.

@@ -12,9 +12,16 @@ Send, swap and build on Solana with NEIRO as your gas. NPN connects humans, agen
 
 ## Start here with your agent
 
+- **[NEIRO ID](https://github.com/bropump/neiro-id)** Register an onchain wallet name, publish links or edit a profile with the [agent guide](https://github.com/bropump/neiro-id/blob/main/NEIRO-ID-AGENTS.txt).
 - **[Client / builder →](docs/BUILD-WITH-NEIRO.md)** Use NPN or build apps where users pay transaction costs in NEIRO.
 - **[Run an operator →](#set-up-your-operator)** Five steps for you; your agent handles installation on your computer or in the cloud.
 - **[Client verifications →](Client%20verifications/README.md)** See verified payments, wallets and applications.
+
+## Verify on Solana
+
+**SPL Record program** [`recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5`](https://orbmarkets.io/address/recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5)
+
+[Operator listings](https://neiropay.com/#operator-records) use one signed account per listing with the operator wallet, URL and fee terms. Discover them with the [NEIRO069 filters](docs/SPL-RECORD-LISTINGS.md#discovery-and-client-checks). [NEIRO ID names](https://neiropay.com/neiro-id/#onchain) use separate accounts with the NEIROID1 marker. Only a resolved receiving wallet is a payment destination.
 
 ---
 
