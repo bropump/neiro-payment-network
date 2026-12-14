@@ -286,6 +286,62 @@ impl DirectTpuSender {
             quic_errors,
         }
     }
+
+    /// Non-blocking snapshot for UI frames (never waits on QUIC warmup mutex).
+    pub fn stats_now(&self) -> TpuStatsSnapshot {
+        let (ready, quic_sent, quic_errors) = self
+            .state
+            .try_lock()
+            .ok()
+            .and_then(|guard| {
+                guard.running.as_ref().map(|running| {
+                    let (sent, errs) = running
+                        .stats
+                        .lock()
+                        .ok()
+                        .and_then(|s| {
+                            s.as_ref().map(|st| {
+                                let v = st.to_non_atomic();
+                                let errs = v.connect_error_other
+                                    + v.connect_error_cids_exhausted
+                                    + v.connect_error_invalid_remote_address
+                                    + v.connection_error_timed_out
+                                    + v.connection_error_application_closed
+                                    + v.connection_error_reset
+                                    + v.connection_error_locally_closed
+                                    + v.connection_error_transport_error
+                                    + v.write_error_connection_lost
+                                    + v.write_error_stopped;
+                                (v.successfully_sent, errs)
+                            })
+                        })
+                        .unwrap_or((0, 0));
+                    (true, sent, errs)
+                })
+            })
+            .unwrap_or((false, 0, 0));
+        let last_path = match self.last_path.load(Ordering::Relaxed) {
+            PATH_TPU => Some("tpu".to_string()),
+            PATH_RPC_FALLBACK => Some("rpc_fallback".to_string()),
+            PATH_RPC => Some("rpc".to_string()),
+            _ => None,
+        };
+        TpuStatsSnapshot {
+            enabled: self.is_enabled(),
+            ready,
+            tpu_attempts: self.tpu_attempts.load(Ordering::Relaxed),
+            tpu_landed: self.tpu_landed.load(Ordering::Relaxed),
+            rpc_fallbacks: self.rpc_fallbacks.load(Ordering::Relaxed),
+            rpc_only: self.rpc_only.load(Ordering::Relaxed),
+            last_land_ms: self
+                .has_last_land
+                .load(Ordering::Relaxed)
+                .then(|| self.last_land_ms.load(Ordering::Relaxed)),
+            last_path,
+            quic_sent,
+            quic_errors,
+        }
+    }
 }
 
 pub fn apply_env_override(configured: bool) -> bool {

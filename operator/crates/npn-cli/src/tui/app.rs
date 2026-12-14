@@ -142,6 +142,7 @@ pub enum Modal {
     },
     Setting(super::settings::Editor),
     PolicyList(super::policy_lists::Dialog),
+    Palette(super::palette::Palette),
 
 }
 
@@ -204,6 +205,8 @@ pub struct AppState {
     pub config: OperatorConfig,
     pub activity_filter: ActivityFilter,
     pub activity_scroll: usize,
+    pub activity_selected: usize,
+    pub frame_tick: u64,
     pub settings_field: SettingsField,
     pub rpc_probe: Option<RpcProbeResult>,
     pub modal: Option<Modal>,
@@ -240,6 +243,8 @@ impl AppState {
             config,
             activity_filter: ActivityFilter::All,
             activity_scroll: 0,
+            activity_selected: 0,
+            frame_tick: 0,
             settings_field: SettingsField::Listing,
             rpc_probe: None,
             modal: None,
@@ -455,6 +460,18 @@ impl AppState {
             uptime_secs: 7_425,
             has_backup: false,
             direct_tpu: true,
+            tpu_stats: Some(npn_core::tpu_sender::TpuStatsSnapshot {
+                enabled: true,
+                ready: true,
+                tpu_attempts: 23,
+                tpu_landed: 23,
+                rpc_fallbacks: 0,
+                rpc_only: 0,
+                last_land_ms: Some(197),
+                last_path: Some("tpu".into()),
+                quic_sent: 104,
+                quic_errors: 0,
+            }),
             last_error: None,
         }
     }

@@ -11,7 +11,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table},
+    widgets::{Block, BorderType, Borders, Cell, LineGauge, Padding, Paragraph, Row, Table, Wrap},
     Frame,
 };
 
@@ -22,16 +22,18 @@ pub(super) fn overview(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let setup = app.snapshot.balances_known && !app.snapshot.listed_on_chain;
     let roomy = area.width >= 76 && area.height >= 17;
     let tall = roomy && area.height >= 23;
-    let [onboard, totals, endpoint, latency, _gap, activity] = Layout::vertical([
+    let show_telemetry = tall && area.height >= 25;
+    let [onboard, totals, endpoint, telemetry, latency, _gap, activity] = Layout::vertical([
         Constraint::Length(if setup { 2 + u16::from(tall) } else { 0 }),
         Constraint::Length(if tall {
-            6
+            5
         } else if roomy {
             4
         } else {
             3
         }),
         Constraint::Length(if roomy { 2 } else { 1 }),
+        Constraint::Length(if show_telemetry { 4 } else { 0 }),
         Constraint::Length(if roomy && app.snapshot.latency_history.len() >= 4 {
             if tall {
                 4
@@ -52,6 +54,9 @@ pub(super) fn overview(frame: &mut Frame, area: Rect, app: &mut AppState) {
     }
     metrics(frame, totals, &app.snapshot);
     public_url(frame, endpoint, app);
+    if show_telemetry {
+        telemetry_strip(frame, telemetry, app);
+    }
     response_time(frame, latency, &app.snapshot);
     recent(frame, activity, app);
 }
@@ -211,21 +216,44 @@ pub(super) fn metric(
     if area.is_empty() {
         return;
     }
-    let pad = (area.width as usize)
-        .saturating_sub(value.len().max(label.len()))
-        .min(if area.width >= 22 { 2 } else { 1 }) as u16;
-    frame.render_widget(Block::default().style(theme::panel_style()), area);
-    let body = Rect::new(
-        area.x + pad,
-        area.y + area.height.saturating_sub(2) / 2,
-        area.width - pad,
-        area.height.min(2),
-    );
     let style = if known {
         theme::strong().fg(color)
     } else {
         theme::muted_style()
     };
+    if area.height >= 4 && area.width >= 14 {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme::border_style())
+            .style(theme::panel_style());
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let shown = end_ellipsis(value, inner.width.into());
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(label, theme::muted_style()),
+                Span::styled(" ●", Style::default().fg(color)),
+            ]),
+            Line::styled(shown, style),
+        ];
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
+    let pad = (area.width as usize)
+        .saturating_sub(value.len().max(label.len()))
+        .min(if area.width >= 22 { 2 } else { 1 }) as u16;
+    let card = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(if known { color } else { theme::palette().border }))
+        .style(theme::panel_style());
+    frame.render_widget(card, area);
+    let body = Rect::new(
+        area.x + pad.max(1),
+        area.y + area.height.saturating_sub(2) / 2,
+        area.width.saturating_sub(pad.max(1)),
+        area.height.min(2),
+    );
     let shown = end_ellipsis(value, body.width.into());
     let mut lines = vec![];
     if body.height > 1 {
@@ -233,6 +261,113 @@ pub(super) fn metric(
     }
     lines.push(Line::styled(shown, style));
     frame.render_widget(Paragraph::new(lines), body);
+}
+
+fn telemetry_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    if area.height < 3 || area.width < 60 {
+        return;
+    }
+    let p = theme::palette();
+    let card_area = rows_of(area, 3);
+    let [runway_box, tpu_box] = Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
+        .spacing(2)
+        .areas(card_area);
+
+    // Left: SOL Runway Gauge + quick [w] Swap
+    let runway_block = Block::default()
+        .title(Span::styled(" SOL Runway ", theme::muted_style()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_style())
+        .padding(Padding::horizontal(1))
+        .style(theme::panel_style());
+    let r_inner = runway_block.inner(runway_box);
+    frame.render_widget(runway_block, runway_box);
+
+    let show_swap = app.snapshot.balances_known && app.snapshot.neiro_raw > 0 && r_inner.width >= 26;
+    let [gauge_area, swap_btn] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(if show_swap { 10 } else { 0 }),
+    ])
+    .spacing(u16::from(show_swap))
+    .areas(r_inner);
+
+    let sol = app.snapshot.sol_lamports;
+    let est_txs = sol / 10_000;
+    let ratio = (sol as f64 / 20_000_000.0).clamp(0.0, 1.0); // 0.02 SOL = full bar
+    let (label, color) = if !app.snapshot.balances_known {
+        ("Syncing…".to_string(), p.muted)
+    } else if sol < 1_200_000 {
+        ("0-SOL rescue ready ".to_string(), p.violet)
+    } else if sol < 5_000_000 {
+        (format!("~{est_txs} txs · low "), p.amber)
+    } else {
+        (format!("~{est_txs} txs "), p.emerald)
+    };
+    frame.render_widget(
+        LineGauge::default()
+            .ratio(ratio)
+            .label(Span::styled(label, Style::default().fg(color)))
+            .filled_style(Style::default().fg(color))
+            .unfilled_style(theme::border_style()),
+        gauge_area,
+    );
+    if show_swap {
+        action(
+            frame,
+            swap_btn,
+            &mut app.hit,
+            KeyCode::Char('w').into(),
+            "[w] Swap",
+            sol < 5_000_000,
+        );
+    }
+
+    // Right: Direct-to-TPU QUIC Telemetry
+    let tpu_block = Block::default()
+        .title(Span::styled(" ⚡ Direct-to-TPU (QUIC) ", theme::violet_bold()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_style())
+        .padding(Padding::horizontal(1))
+        .style(theme::panel_style());
+    let t_inner = tpu_block.inner(tpu_box);
+    frame.render_widget(tpu_block, tpu_box);
+
+    let tpu_line = match &app.snapshot.tpu_stats {
+        Some(t) if t.enabled && t.ready => {
+            let mut spans = vec![Span::styled("● Ready", theme::accent_bold())];
+            if t.tpu_attempts > 0 {
+                let pct = (t.tpu_landed * 100) / t.tpu_attempts.max(1);
+                spans.push(Span::styled(
+                    format!(" · {pct}% ({}/{})", t.tpu_landed, t.tpu_attempts),
+                    theme::strong(),
+                ));
+            } else {
+                spans.push(Span::styled(" · 4-leader fanout", theme::muted_style()));
+            }
+            if let Some(ms) = t.last_land_ms {
+                spans.push(Span::styled(" · ", theme::muted_style()));
+                spans.push(Span::styled(format!("{ms}ms"), theme::latency_style(ms)));
+            }
+            if t.rpc_fallbacks > 0 {
+                spans.push(Span::styled(
+                    format!(" · {} fb", t.rpc_fallbacks),
+                    theme::amber_bold(),
+                ));
+            }
+            Line::from(spans)
+        }
+        Some(t) if t.enabled => Line::from(vec![
+            Span::styled(
+                format!("{} Warming QUIC leader sockets…", theme::spinner(app.frame_tick)),
+                theme::sky_bold(),
+            ),
+        ]),
+        _ if app.snapshot.direct_tpu => Line::styled("● Enabled · standby", theme::sky_bold()),
+        _ => Line::styled("○ Off (RPC-only mode)", theme::muted_style()),
+    };
+    frame.render_widget(Paragraph::new(tpu_line), t_inner);
 }
 
 fn fees_heading(status: npn_core::activity::FeeHistoryStatus, width: u16) -> &'static str {
@@ -410,11 +545,14 @@ fn response_time(frame: &mut Frame, area: Rect, snapshot: &EngineSnapshot) {
             }
         }
         let plot = Rect::new(chart.x, chart.y, scaled.len() as u16, height);
+        let spark_color = theme::latency_style(*last)
+            .fg
+            .unwrap_or_else(|| theme::palette().sky);
         frame.render_widget(
             ratatui::widgets::Sparkline::default()
                 .data(&scaled)
                 .max(steps)
-                .style(Style::default().fg(theme::SKY)),
+                .style(Style::default().fg(spark_color)),
             plot,
         );
         frame.render_widget(
@@ -491,6 +629,8 @@ fn recent(frame: &mut Frame, area: Rect, app: &mut AppState) {
         app.snapshot.recent_activity.iter().take(6),
         ActivityFilter::All,
         false,
+        None,
+        None,
     );
 }
 
@@ -535,23 +675,38 @@ pub(super) fn activity(frame: &mut Frame, area: Rect, app: &mut AppState) {
         );
     }
     heading(frame, heading_row, tr("Client activity"));
-    let filtered = app.filtered_activity();
+    let filtered: Vec<ActivityItem> = app.filtered_activity().into_iter().cloned().collect();
+    let total = filtered.len();
+    let selected = if total == 0 {
+        0
+    } else {
+        app.activity_selected.min(total - 1)
+    };
+    app.activity_selected = selected;
+
     let shown = usize::from(body.height.saturating_sub(1));
-    let offset = app
+    let mut offset = app
         .activity_scroll
-        .min(filtered.len().saturating_sub(shown.max(1)));
+        .min(total.saturating_sub(shown.max(1)));
+    if shown > 0 {
+        if selected < offset {
+            offset = selected;
+        } else if selected >= offset + shown {
+            offset = selected + 1 - shown;
+        }
+    }
     if count.width >= 8 {
-        let indicator = if filtered.len() > shown && shown > 0 {
+        let indicator = if total > shown && shown > 0 {
             localized!("{}–{} of {}",
                 offset + 1,
-                (offset + shown).min(filtered.len()),
-                filtered.len()
+                (offset + shown).min(total),
+                total
             )
         } else {
             format!(
                 "{} {}",
-                filtered.len(),
-                if filtered.len() == 1 {
+                total,
+                if total == 1 {
                     tr("event")
                 } else {
                     tr("events")
@@ -565,14 +720,130 @@ pub(super) fn activity(frame: &mut Frame, area: Rect, app: &mut AppState) {
             count,
         );
     }
-    ledger(
-        frame,
-        body,
-        filtered.into_iter().skip(offset),
-        app.activity_filter,
-        true,
-    );
+
+    let split = body.width >= 92 && total > 0 && body.height >= 7;
+    if split {
+        let [table_area, inspector_area] = Layout::horizontal([
+            Constraint::Percentage(62),
+            Constraint::Percentage(38),
+        ])
+        .spacing(2)
+        .areas(body);
+        let picked = filtered.get(selected).cloned();
+        let filter_kind = app.activity_filter;
+        ledger(
+            frame,
+            table_area,
+            filtered.iter().skip(offset),
+            filter_kind,
+            true,
+            Some((offset, selected)),
+            Some(&mut app.hit),
+        );
+        if let Some(item) = picked {
+            render_inspector(frame, inspector_area, &item, &mut app.hit);
+        }
+    } else {
+        let filter_kind = app.activity_filter;
+        ledger(
+            frame,
+            body,
+            filtered.iter().skip(offset),
+            filter_kind,
+            true,
+            if total > 0 { Some((offset, selected)) } else { None },
+            Some(&mut app.hit),
+        );
+    }
     app.activity_scroll = offset;
+}
+
+fn render_inspector(
+    frame: &mut Frame,
+    area: Rect,
+    item: &ActivityItem,
+    hit: &mut super::pointer::Pointer,
+) {
+    let p = theme::palette();
+    let (badge, accent) = match item.kind {
+        ActivityKind::Payment if item.status == "Confirmed" => ("✓ Payment · Confirmed", p.emerald),
+        ActivityKind::Payment => ("◌ Payment · Pending", p.amber),
+        ActivityKind::Quote => ("◆ Fee Quote", p.sky),
+        ActivityKind::Failed => ("✕ Failed Request", p.rose),
+    };
+    let block = Block::default()
+        .title(Span::styled(" Inspector ", theme::strong()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(accent))
+        .padding(Padding::new(2, 2, 1, 1))
+        .style(theme::panel_style());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 4 || inner.width < 16 {
+        return;
+    }
+
+    let has_sig = item.signature.is_some();
+    let [details, btns] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(if has_sig { 1 } else { 0 }),
+    ])
+    .areas(inner);
+
+    let mut lines = vec![
+        Line::styled(badge, Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Summary  ", theme::muted_style()),
+            Span::styled(request_summary(item), theme::strong()),
+        ]),
+        Line::from(vec![
+            Span::styled("Method   ", theme::muted_style()),
+            Span::styled(item.method.as_str(), theme::sky_bold()),
+        ]),
+        Line::from(vec![
+            Span::styled("Latency  ", theme::muted_style()),
+            Span::styled(format!("{} ms", item.latency_ms), theme::latency_style(item.latency_ms)),
+            Span::styled(format!("  ·  {}", format_ago(item.timestamp_secs)), theme::muted_style()),
+        ]),
+    ];
+    if let Some(raw) = item.fee_neiro_raw {
+        lines.push(Line::from(vec![
+            Span::styled("Fee      ", theme::muted_style()),
+            Span::styled(
+                format!("+{} NEIRO", grouped(&format_units(raw, 6))),
+                theme::accent_bold(),
+            ),
+        ]));
+    }
+    if let Some(lamports) = item.fee_lamports {
+        lines.push(Line::from(vec![
+            Span::styled("Gas      ", theme::muted_style()),
+            Span::styled(format!("{} SOL", format_units(lamports, 9)), theme::muted_style()),
+        ]));
+    }
+    if let Some(sig) = &item.signature {
+        lines.push(Line::from(vec![
+            Span::styled("Signature ", theme::muted_style()),
+            Span::styled(short_addr(sig), theme::sky_bold()),
+        ]));
+    }
+    if let Some(err) = item.error_code {
+        lines.push(Line::from(vec![
+            Span::styled("Error    ", theme::muted_style()),
+            Span::styled(format!("code {err}"), theme::rose_bold()),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), details);
+
+    if has_sig && !btns.is_empty() {
+        let [open_btn, copy_btn] = Layout::horizontal([Constraint::Fill(1); 2])
+            .spacing(1)
+            .areas(btns);
+        action(frame, open_btn, hit, KeyCode::Char('o').into(), "[o] Open Orb", true);
+        action(frame, copy_btn, hit, KeyCode::Char('c').into(), "[c] Copy sig", false);
+    }
 }
 
 fn request_summary(item: &ActivityItem) -> &str {
@@ -593,6 +864,8 @@ fn ledger<'a>(
     items: impl Iterator<Item = &'a ActivityItem>,
     filter: ActivityFilter,
     detailed: bool,
+    selection: Option<(usize, usize)>,
+    mut hit: Option<&mut super::pointer::Pointer>,
 ) {
     if area.is_empty() {
         return;
@@ -662,7 +935,17 @@ fn ledger<'a>(
         widths.push(Constraint::Length(if crate::language::effective() == crate::language::Language::English { 7 } else { 12 }));
         labels.push(Cell::from(tr("Time")));
     }
+    let header_rows = u16::from(area.height > 1);
+    let p = theme::palette();
     let rows = visible.into_iter().enumerate().map(|(i, event)| {
+        let abs_idx = selection.map_or(i, |(off, _)| off + i);
+        let is_selected = selection.is_some_and(|(_, sel)| sel == abs_idx);
+        if let Some(pointer) = hit.as_deref_mut() {
+            let row_y = area.y + header_rows + i as u16;
+            if row_y < area.bottom() {
+                pointer.bind(Rect::new(area.x, row_y, area.width, 1), HitAction::ActivityRow(abs_idx));
+            }
+        }
         let (kind, accent) = match event.kind {
             ActivityKind::Payment => (tr("Payment"), theme::accent_bold()),
             ActivityKind::Quote => (tr("Quote"), theme::sky_bold()),
@@ -673,8 +956,13 @@ fn ledger<'a>(
         } else {
             kind
         };
+        let label_text = if is_selected {
+            format!("▸ {label}")
+        } else {
+            label.to_string()
+        };
         let mut cells = vec![
-            Cell::from(label).style(accent),
+            Cell::from(label_text).style(accent),
             Cell::from(request_summary(event)),
             Cell::from(
                 Line::raw(
@@ -696,7 +984,10 @@ fn ledger<'a>(
             }));
         }
         if latency {
-            cells.push(Cell::from(format!("{} ms", event.latency_ms)));
+            cells.push(
+                Cell::from(format!("{} ms", event.latency_ms))
+                    .style(theme::latency_style(event.latency_ms)),
+            );
         }
         if receipt {
             cells.push(
@@ -713,10 +1004,12 @@ fn ledger<'a>(
         if time {
             cells.push(Cell::from(format_ago(event.timestamp_secs)).style(theme::muted_style()));
         }
-        Row::new(cells).style(if i % 2 == 0 {
+        Row::new(cells).style(if is_selected {
+            theme::control()
+        } else if i % 2 == 0 {
             theme::bg_style()
         } else {
-            theme::bg_style().bg(theme::STRIPE)
+            theme::bg_style().bg(p.stripe)
         })
     });
     let table = Table::new(rows, widths)

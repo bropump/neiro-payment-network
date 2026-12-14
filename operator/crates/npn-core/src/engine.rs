@@ -105,6 +105,8 @@ pub struct EngineSnapshot {
     pub has_backup: bool,
     #[serde(default)]
     pub direct_tpu: bool,
+    #[serde(default)]
+    pub tpu_stats: Option<crate::tpu_sender::TpuStatsSnapshot>,
     pub last_error: Option<String>,
 }
 
@@ -261,6 +263,7 @@ impl EngineHandle {
             uptime_secs: 0,
             has_backup: crate::wallet_directory::backup_status(&app_dir, payer, config.has_backup)?,
             direct_tpu: direct_tpu_enabled,
+            tpu_stats: Some(confirmer.tpu_stats_now()),
             last_error: None,
         };
 
@@ -688,6 +691,7 @@ impl EngineHandle {
     pub fn snapshot(&self) -> EngineSnapshot {
         let mut snap = self.state.lock().unwrap().clone();
         snap.uptime_secs = self.started_at.elapsed().as_secs();
+        snap.tpu_stats = Some(self.confirmer.tpu_stats_now());
         snap
     }
 

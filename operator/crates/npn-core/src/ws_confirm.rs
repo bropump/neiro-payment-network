@@ -168,6 +168,9 @@ impl WsTransactionConfirmer {
     pub async fn tpu_stats(&self) -> crate::tpu_sender::TpuStatsSnapshot {
         self.tpu.stats().await
     }
+    pub fn tpu_stats_now(&self) -> crate::tpu_sender::TpuStatsSnapshot {
+        self.tpu.stats_now()
+    }
     pub async fn shutdown_tpu(&self) {
         self.tpu.shutdown().await;
     }

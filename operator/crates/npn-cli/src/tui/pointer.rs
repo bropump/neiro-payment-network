@@ -11,6 +11,9 @@ pub enum HitAction {
     VerifyRelay(SettingsField),
     FormField(usize),
     WalletRow(usize),
+    ActivityRow(usize),
+    SwapPreset(u8),
+    PaletteRow(usize),
 }
 
 impl From<KeyCode> for HitAction {

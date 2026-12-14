@@ -60,6 +60,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
             &app.qr_lines,
             &mut app.hit,
             app.relay_applying,
+            app.frame_tick,
         );
     }
     if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
@@ -100,28 +101,56 @@ fn rounded_block(title: impl Into<String>) -> Block<'static> {
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
+    let p = theme::palette();
     let (label, style) = if app.snapshot.status == EngineStatus::ReadyToList && app.snapshot.listing_exists {
         (tr("Update listing"), theme::amber_bold())
     } else {
         status_badge(app.snapshot.status)
     };
     let header = rows_of(area, 1);
-    let status = Line::from(vec![
-        Span::styled(if area.width >= 64 { tr("Solana mainnet  ") } else { "" }, theme::muted_style()),
-        Span::styled(format!(" ● {label} "), style.bg(theme::PANEL)),
-    ]);
+    let dot = if app.snapshot.status == EngineStatus::Running {
+        theme::pulse(app.frame_tick)
+    } else {
+        "●"
+    };
+    let mut right_spans = Vec::new();
+    if area.width >= 76 && app.snapshot.direct_tpu {
+        let ready = app
+            .snapshot
+            .tpu_stats
+            .as_ref()
+            .is_some_and(|t| t.ready);
+        if ready {
+            right_spans.push(Span::styled(" ⚡ TPU ", theme::violet_bold().bg(p.panel)));
+            right_spans.push(Span::raw(" "));
+        } else {
+            right_spans.push(Span::styled(
+                format!(" {} TPU ", theme::spinner(app.frame_tick)),
+                theme::muted_style().bg(p.panel),
+            ));
+            right_spans.push(Span::raw(" "));
+        }
+    }
+    if area.width >= 64 {
+        right_spans.push(Span::styled(tr("Solana mainnet  "), theme::muted_style()));
+    }
+    right_spans.push(Span::styled(format!(" {dot} {label} "), style.bg(p.panel)));
+    let status = Line::from(right_spans);
     let [brand, badge] = Layout::horizontal([
         Constraint::Fill(1), Constraint::Length(status.width() as u16)
     ]).areas(header);
-    let mut identity = vec![Span::styled("NPN Kora", theme::strong())];
+    let mut identity = vec![
+        Span::styled("◆ ", theme::sky_bold()),
+        Span::styled("NPN Kora", theme::strong()),
+    ];
     if brand.width >= 21 {
         identity.push(Span::styled(format!("  v{CURRENT_VERSION}"), theme::muted_style()));
     }
-    if brand.width >= 64 && !app.snapshot.node_id.is_empty() {
+    if brand.width >= 66 && !app.snapshot.node_id.is_empty() {
         identity.push(Span::styled(tr("   Installation "), theme::muted_style()));
         identity.push(Span::raw(super::app::short_addr(&app.snapshot.node_id)));
     }
-    if brand.width >= 35 {
+    if brand.width >= 37 {
         identity.push(Span::styled(localized!("   Up {}", format_uptime(app.snapshot.uptime_secs)), theme::muted_style()));
     }
     frame.render_widget(Paragraph::new(Line::from(identity)), brand);
@@ -144,7 +173,8 @@ pub(crate) fn action(
     let style = if hover {
         theme::hover_style()
     } else if primary {
-        theme::strong().bg(theme::SKY).fg(theme::BG)
+        let p = theme::palette();
+        theme::strong().bg(p.sky).fg(p.bg)
     } else {
         theme::control()
     };
@@ -379,8 +409,9 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
             notice,
         );
     }
-    let [hint, refresh, help, quit] = Layout::horizontal([
+    let [hint, palette_btn, refresh, help, quit] = Layout::horizontal([
         Constraint::Fill(1),
+        Constraint::Length(if keys.width >= 62 { 13 } else { 0 }),
         Constraint::Length(12),
         Constraint::Length(9),
         Constraint::Length(9),
@@ -388,13 +419,25 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &mut AppState) {
     .spacing(1)
     .areas(keys);
     let hint_text = match app.tab {
+        Tab::Activity if hint.width >= 44 => "↑↓ Select · [o] Orb · [f] Filter · [/] Palette",
         Tab::Activity if hint.width >= 32 => tr("↑ ↓ Scroll   ·   [f] Change filter"),
         Tab::Activity => tr("↑ ↓ Scroll"),
         Tab::Settings => tr("↑ ↓ Select   ·   Enter open"),
+        Tab::Overview if hint.width >= 36 => "Tab Switch · [w] Swap · [/] Palette",
         _ => tr("Tab / ← →  Switch view"),
     };
     if hint.width >= 10 {
         frame.render_widget(Paragraph::new(hint_text).style(theme::muted_style()), hint);
+    }
+    if !palette_btn.is_empty() {
+        action(
+            frame,
+            palette_btn,
+            &mut app.hit,
+            KeyCode::Char('/').into(),
+            "[/] Palette",
+            false,
+        );
     }
     for (rect, key, label) in [
         (refresh, 'r', tr("[r] Refresh")),
@@ -438,9 +481,44 @@ fn modal_buttons(
     }
 }
 
+fn render_shadow(frame: &mut Frame, rect: Rect) {
+    let bounds = frame.area();
+    if rect.right() < bounds.right() && rect.height > 1 {
+        let right = Rect::new(rect.right(), rect.y + 1, 1, rect.height.min(bounds.bottom() - rect.y - 1));
+        frame.render_widget(Block::default().style(theme::shadow_style()), right);
+    }
+    if rect.bottom() < bounds.bottom() && rect.width > 1 {
+        let bottom = Rect::new(
+            rect.x + 1,
+            rect.bottom(),
+            rect.width.min(bounds.right() - rect.x - 1),
+            1,
+        );
+        frame.render_widget(Block::default().style(theme::shadow_style()), bottom);
+    }
+}
+
 pub(super) fn dialog(frame: &mut Frame, rect: Rect, title: &str) -> Rect {
+    render_shadow(frame, rect);
     frame.render_widget(Clear, rect);
     let block = rounded_block(title).border_style(theme::active_border_style());
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    inner
+}
+
+pub(super) fn dialog_padded(
+    frame: &mut Frame,
+    rect: Rect,
+    title: &str,
+    accent: ratatui::style::Color,
+) -> Rect {
+    render_shadow(frame, rect);
+    frame.render_widget(Clear, rect);
+    let h_pad = if rect.width >= 58 { 2 } else { 1 };
+    let block = rounded_block(title)
+        .border_style(Style::default().fg(accent))
+        .padding(ratatui::widgets::Padding::new(h_pad, h_pad, 1, 1));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     inner
@@ -511,10 +589,12 @@ fn render_modal(
     qr: &[String],
     hit: &mut Pointer,
     relay_applying: bool,
+    frame_tick: u64,
 ) {
     match modal {
         Modal::Language(picker) => picker.render(frame, area, hit),
-        Modal::Swap(dialog) => super::swap::render(frame, area, dialog, snapshot, hit),
+        Modal::Palette(palette) => palette.render(frame, area, hit, frame_tick),
+        Modal::Swap(dialog) => super::swap::render(frame, area, dialog, snapshot, hit, frame_tick),
         Modal::Withdraw(dialog) => super::withdrawal::render(frame, area, dialog, snapshot, hit),
         Modal::Recovery{has_words,backed_up,address} => super::wallet_screen::recovery(frame,area,*has_words,*backed_up,address,hit),
         Modal::Receive => super::wallet_screen::receive(frame,area,&snapshot.pubkey,qr,hit),

@@ -457,7 +457,11 @@ pub enum SwapStatus {
 pub struct SwapReceipt {
     pub signature: Signature,
     pub amount: u64,
+    #[serde(default)]
+    pub expected: u64,
     pub minimum: u64,
+    #[serde(default)]
+    pub sponsor_fee_neiro: Option<u64>,
     pub status: SwapStatus,
     expiry: u64,
 }
@@ -810,7 +814,9 @@ impl SwapService {
             let receipt = SwapReceipt {
                 signature,
                 amount: q.amount,
+                expected: q.expected,
                 minimum: q.minimum,
+                sponsor_fee_neiro: Some(sponsor.fee_neiro),
                 status: SwapStatus::Pending,
                 expiry: q.expires,
             };
@@ -821,7 +827,9 @@ impl SwapService {
         let mut receipt = SwapReceipt {
             signature: tx.signatures[0],
             amount: q.amount,
+            expected: q.expected,
             minimum: q.minimum,
+            sponsor_fee_neiro: None,
             status: SwapStatus::Pending,
             expiry: q.expires,
         };

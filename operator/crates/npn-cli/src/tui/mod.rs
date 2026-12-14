@@ -1,5 +1,6 @@
 use crate::language::tr;
 mod language_picker;
+mod palette;
 pub mod app;
 pub(crate) mod pointer;
 mod qr;
@@ -276,13 +277,32 @@ pub async fn run_with_auth(
             else { execute!(io::stdout(), DisableBracketedPaste)?; }
             bracketed_paste = needs_paste;
         }
+        app.frame_tick = app.frame_tick.wrapping_add(1);
         term.draw(|frame| ui::render(frame, &mut app))?;
         terminal_pointer.update(app.hit.focus().is_some())?;
-        if !event::poll(Duration::from_millis(180))? { continue; }
+        let poll_ms = if matches!(&app.modal, Some(Modal::Swap(d)) if d.is_busy())
+            || matches!(app.modal, Some(Modal::Palette(_)))
+        {
+            100
+        } else {
+            180
+        };
+        if !event::poll(Duration::from_millis(poll_ms))? { continue; }
         let result = match event::read()? {
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) { break; }
-                if app.modal.is_some() { modal(&mut app, backend, auth, k.code) } else { key(&mut app, backend, auth, &check_release, k.code).await }
+                if k.code == KeyCode::Char('k') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                    if matches!(app.modal, Some(Modal::Palette(_))) {
+                        app.modal = None;
+                    } else if app.modal.is_none() {
+                        app.modal = Some(Modal::Palette(palette::Palette::open()));
+                    }
+                    Ok(())
+                } else if app.modal.is_some() {
+                    modal(&mut app, backend, auth, k.code)
+                } else {
+                    key(&mut app, backend, auth, &check_release, k.code).await
+                }
             }
             Event::Paste(value) => {
                 let value = Zeroizing::new(value);
@@ -317,7 +337,30 @@ pub async fn run_with_auth(
                             key(&mut app, backend, auth, &check_release, KeyCode::Enter).await
                         }
                         pointer::HitAction::Filter(filter) => {
-                            app.activity_filter = filter; app.activity_scroll = 0; Ok(())
+                            app.activity_filter = filter; app.activity_scroll = 0; app.activity_selected = 0; Ok(())
+                        }
+                        pointer::HitAction::ActivityRow(index) => {
+                            app.activity_selected = index;
+                            Ok(())
+                        }
+                        pointer::HitAction::SwapPreset(pct) => {
+                            let avail = app.snapshot.neiro_raw;
+                            if let Some(Modal::Swap(d)) = &mut app.modal {
+                                d.apply_preset(pct, avail);
+                            }
+                            Ok(())
+                        }
+                        pointer::HitAction::PaletteRow(index) => {
+                            let cmd = if let Some(Modal::Palette(p)) = &mut app.modal {
+                                p.select_index(index)
+                            } else {
+                                None
+                            };
+                            if let Some(cmd) = cmd {
+                                app.modal = None;
+                                run_palette_command(&mut app, backend, cmd)?;
+                            }
+                            Ok(())
                         }
                         pointer::HitAction::WalletRow(index) => {
                             if let Some(Modal::Wallets(d)) = &mut app.modal { d.focus(index); }
@@ -354,7 +397,17 @@ pub async fn run_with_auth(
 }
 
 fn scroll(a:&mut AppState,down:bool) {
-    a.activity_scroll=if down {(a.activity_scroll+1).min(a.filtered_activity().len().saturating_sub(1))}else{a.activity_scroll.saturating_sub(1)};
+    let len = a.filtered_activity().len();
+    if len == 0 {
+        a.activity_scroll = 0;
+        a.activity_selected = 0;
+        return;
+    }
+    a.activity_selected = if down {
+        (a.activity_selected + 1).min(len - 1)
+    } else {
+        a.activity_selected.saturating_sub(1)
+    };
 }
 pub(crate) fn trigger_reveal_mnemonic(a: &mut AppState, auth: &dyn OwnerAuthorizer) {
     if !a.has_recovery_wallet() {
@@ -409,8 +462,25 @@ async fn key(a: &mut AppState, b: &EngineHandle, auth: &dyn OwnerAuthorizer, che
         BackTab|Left=>a.tab=a.tab.prev(),
         Char('q')=>a.should_quit=true,
         Char('?')=>a.modal=Some(Modal::Help),
-        Char('f')=>{a.activity_filter=a.activity_filter.next();a.activity_scroll=0;}
+        Char('/')=>a.modal=Some(Modal::Palette(palette::Palette::open())),
+        Char('f')=>{a.activity_filter=a.activity_filter.next();a.activity_scroll=0;a.activity_selected=0;}
         Char('j')|Char('k')|Down|Up if a.tab==app::Tab::Activity=>scroll(a,matches!(k,Char('j')|Down)),
+        Char('o') if a.tab==app::Tab::Activity => {
+            if let Some(sig) = a.filtered_activity().get(a.activity_selected).and_then(|item| item.signature.as_deref()) {
+                let url = format!("https://orbmarkets.io/tx/{sig}");
+                open_public_url(&url)?;
+                a.show_toast("Opened transaction in Orb Explorer", false);
+            }
+        }
+        Char('c') if a.tab==app::Tab::Activity => {
+            if let Some(sig) = a.filtered_activity().get(a.activity_selected).and_then(|item| item.signature.as_deref()).map(str::to_owned) {
+                let copied = copy_public_text(&sig)?;
+                a.show_toast(format!("Signature {copied}"), false);
+            } else {
+                let copied = copy_public_text(&a.snapshot.pubkey)?;
+                a.show_toast(format!("{} {copied}", tr("Address")), false);
+            }
+        }
         Up|Down if a.tab==app::Tab::Settings => settings::step(a, k == Down),
         Char('j')=>{
             ensure!(a.snapshot.balances_known, tr("Refresh the mainnet account before joining"));
@@ -429,7 +499,7 @@ async fn key(a: &mut AppState, b: &EngineHandle, auth: &dyn OwnerAuthorizer, che
         Char('m') if a.tab == app::Tab::Wallet => a.modal=Some(Modal::Wallets(wallets::Picker::open(a)?)),
         Char('p') if a.tab == app::Tab::Wallet => a.modal=Some(Modal::Privy(privy::Dialog::open()?)),
         Char('x') if a.tab == app::Tab::Wallet => a.modal=Some(Modal::Withdraw(withdrawal::WithdrawalDialog::open(b)?)),
-        Char('w') if a.tab == app::Tab::Wallet => a.modal=Some(Modal::Swap(swap::SwapDialog::open(b)?)),
+        Char('w') if matches!(a.tab, app::Tab::Wallet | app::Tab::Overview) => a.modal=Some(Modal::Swap(swap::SwapDialog::open(b)?)),
         Char('s') => trigger_reveal_mnemonic(a, auth),
         Char('b') => trigger_backup_export(a, auth),
         Char('i') => open_recovery_check(a)?,
@@ -481,6 +551,69 @@ fn show_import(a:&mut AppState, adding:bool) {
         error: None,
     });
 }
+pub(super) fn open_public_url(url: &str) -> Result<()> {
+    ensure!(url.starts_with("https://"), "Only HTTPS links can be opened.");
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .spawn()
+            .context("Could not open browser")?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .context("Could not open browser")?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .context("Could not open browser")?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    anyhow::bail!("Opening links is not supported on this platform")
+}
+
+fn run_palette_command(
+    a: &mut AppState,
+    b: &EngineHandle,
+    cmd: palette::PaletteCommand,
+) -> Result<()> {
+    use palette::PaletteCommand::*;
+    match cmd {
+        Swap => a.modal = Some(Modal::Swap(swap::SwapDialog::open(b)?)),
+        Withdraw => a.modal = Some(Modal::Withdraw(withdrawal::WithdrawalDialog::open(b)?)),
+        Receive => a.modal = Some(Modal::Receive),
+        Refresh => {
+            b.send(EngineCommand::RefreshBalances)?;
+            a.show_toast("Refreshing wallet and listing…", false);
+        }
+        CopyUrl => {
+            let copied = copy_public_text(&a.snapshot.relay_url)?;
+            a.show_toast(format!("{} {copied}", tr("Listing URL")), false);
+        }
+        CopyAddress => {
+            let copied = copy_public_text(&a.snapshot.pubkey)?;
+            a.show_toast(format!("{} {copied}", tr("Address")), false);
+        }
+        Wallets => a.modal = Some(Modal::Wallets(wallets::Picker::open(a)?)),
+        TabOverview => a.tab = Tab::Overview,
+        TabActivity => a.tab = Tab::Activity,
+        TabWallet => a.tab = Tab::Wallet,
+        TabSettings => a.tab = Tab::Settings,
+        Language => a.modal = Some(Modal::Language(language_picker::Picker::open())),
+        Help => a.modal = Some(Modal::Help),
+    }
+    Ok(())
+}
+
 fn copy_public_text(value: &str) -> Result<&'static str> {
     #[cfg(target_os = "macos")]
     if std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("SSH_TTY").is_none() {
@@ -523,6 +656,12 @@ fn modal(a:&mut AppState,b:&EngineHandle,auth:&dyn OwnerAuthorizer,k:KeyCode)->R
                 let saved = picker.save();
                 a.modal = None;
                 if saved.is_err() { a.show_toast(tr("Could not save language."),true); }
+            }
+        }
+        Modal::Palette(picker) => {
+            if let Some(cmd) = picker.key(k) {
+                a.modal = None;
+                run_palette_command(a, b, cmd)?;
             }
         }
         Modal::Prices(_)=>unreachable!(),
