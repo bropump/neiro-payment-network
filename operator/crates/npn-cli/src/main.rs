@@ -502,13 +502,8 @@ async fn run_paas_standby(missing: &[&str]) -> Result<()> {
         Ok(l) => (l, v6),
         Err(_) => (tokio::net::TcpListener::bind(v4).await?, v4),
     };
-    let body = serde_json::json!({
-        "ok": true,
-        "status": "setup_required",
-        "missing": missing,
-        "hint": "Set NPN_RPC_URL + (NPN_GCP_KEY_VERSION & GOOGLE_APPLICATION_CREDENTIALS_JSON, or NPN_PRIVY_APP_ID/SECRET/WALLET_ID), or open container shell (railway ssh / Bunny Console) and run: npn",
-    })
-    .to_string();
+    let health_body = r#"{"ok":true}"#;
+    let offline_body = r#"{"error":"Operator offline"}"#;
     eprintln!("NPN Operator standby mode on http://{bound} — setup required.");
     eprintln!("Missing: {}", missing.join(", "));
     eprintln!("Set encrypted platform variables (NPN_RPC_URL + Google Cloud KMS or Privy),");
@@ -519,16 +514,25 @@ async fn run_paas_standby(missing: &[&str]) -> Result<()> {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 continue;
             };
-            let payload = body.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
-                let _ = tokio::time::timeout(
+                let n = tokio::time::timeout(
                     std::time::Duration::from_millis(500),
                     socket.read(&mut buf),
                 )
-                .await;
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0);
+                let req_line = std::str::from_utf8(&buf[..n]).unwrap_or("").lines().next().unwrap_or("");
+                let is_health = req_line.starts_with("GET /health ") || req_line.starts_with("HEAD /health ");
+                let (status, payload) = if is_health {
+                    ("200 OK", health_body)
+                } else {
+                    ("503 Service Unavailable", offline_body)
+                };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     payload.len(),
                     payload
                 );
