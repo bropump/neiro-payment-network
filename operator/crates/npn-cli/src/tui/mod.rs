@@ -36,6 +36,29 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+pub(super) fn allow_hover_mouse() -> bool {
+    std::env::var_os("NPN_CONTAINER").is_none()
+        && std::env::var_os("SSH_CONNECTION").is_none()
+        && std::env::var_os("SSH_TTY").is_none()
+}
+
+pub(super) fn enter_screen(out: &mut impl Write, hide_cursor: bool) -> io::Result<()> {
+    execute!(out, EnterAlternateScreen)?;
+    if allow_hover_mouse() {
+        // Local desktop: full mouse clicks + hover highlights.
+        execute!(out, EnableMouseCapture)?;
+    } else {
+        // Over SSH / containers (Railway, Bunny): enable clicks + wheel (1000 + 1006)
+        // WITHOUT 1003 all-motion hover so disconnects never flood 35;x;yM codes.
+        out.write_all(b"\x1b[?1000h\x1b[?1006h")?;
+        out.flush()?;
+    }
+    if hide_cursor {
+        execute!(out, crossterm::cursor::Hide)?;
+    }
+    Ok(())
+}
+
 struct Screen;
 impl Drop for Screen {
     fn drop(&mut self) {
@@ -51,7 +74,7 @@ fn read_portable_wallet(path: &Path) -> Result<OperatorWallet> {
     let result = crate::secret(tr("Unlock the source wallet file: "))
         .and_then(|password| OperatorWallet::restore_encrypted_backup_file(path, &password));
     enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, crossterm::cursor::Hide)?;
+    enter_screen(&mut io::stdout(), true)?;
     result
 }
 
@@ -90,7 +113,7 @@ impl TuiOwnerAuthorizer {
             },
         );
         let _ = enable_raw_mode();
-        let _ = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture, crossterm::cursor::Hide);
+        let _ = enter_screen(&mut io::stdout(), true);
         self.needs_redraw.store(true, Ordering::Release);
         res
     }
@@ -148,7 +171,7 @@ pub async fn run_with_auth(
 ) -> Result<bool> {
     enable_raw_mode()?;
     let _screen = Screen;
-    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+    enter_screen(&mut io::stdout(), false)?;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut app = AppState::new(backend.snapshot(), wallet, cfg);
     app.portable_file = file.map(Path::to_owned);
@@ -573,7 +596,7 @@ async fn key(a: &mut AppState, b: &EngineHandle, auth: &dyn OwnerAuthorizer, che
             execute!(io::stdout(),DisableMouseCapture,LeaveAlternateScreen,crossterm::cursor::Show)?;
             let edited=crate::policy_file::edit(&path);
             enable_raw_mode()?;
-            execute!(io::stdout(),EnterAlternateScreen,EnableMouseCapture,crossterm::cursor::Hide)?;
+            enter_screen(&mut io::stdout(), true)?;
             a.needs_redraw=true;
             edited.map_err(|error| anyhow::anyhow!("{error:#}"))?;
             b.send(EngineCommand::ReloadPolicy)?;
@@ -953,7 +976,7 @@ pub async fn watch(snapshot_path: &Path, control_sock: &Path, config: OperatorCo
         serde_json::from_slice(&raw).context("Invalid live daemon snapshot")?;
     enable_raw_mode()?;
     let mut out = io::stdout();
-    execute!(out, EnterAlternateScreen, EnableMouseCapture, crossterm::cursor::Hide)?;
+    enter_screen(&mut out, true)?;
     let _screen = Screen;
     let mut terminal_pointer = pointer::TerminalPointer::default();
     let mut term = Terminal::new(CrosstermBackend::new(out))?;
@@ -1188,7 +1211,7 @@ fn render_setup(frame: &mut ratatui::Frame, index: usize, hit: &mut pointer::Poi
 pub fn setup_choice() -> Result<String> {
     enable_raw_mode()?;
     let _screen = Screen;
-    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+    enter_screen(&mut io::stdout(), false)?;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut index = if cfg!(target_os = "macos") { 4 } else { 0 };
     let mut hit = pointer::Pointer::default();

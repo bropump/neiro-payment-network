@@ -179,8 +179,13 @@ impl Dialog {
             frame.render_widget(Paragraph::new(tr("Enlarge the terminal or press Esc.")), inner);
             return;
         }
-        let editable = self.editable();
-        let message = if let Some(error) = &self.storage_error {
+        let container_mode = std::env::var_os("NPN_CONTAINER").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            && self.active.is_none();
+        let editable = !container_mode && self.editable();
+        let message = if container_mode {
+            "Containers have no OS Keychain — NPN never writes Privy secrets to disk.\n\nAdd NPN_PRIVY_APP_ID, NPN_PRIVY_APP_SECRET, and NPN_PRIVY_WALLET_ID (plus optional NPN_PRIVY_AUTH_KEY) in Railway / Bunny encrypted Variables, then redeploy.".into()
+        } else if let Some(error) = &self.storage_error {
             error.clone()
         } else if let Some(address) = self.active {
             if self.confirm_disconnect {
@@ -206,10 +211,16 @@ impl Dialog {
             .sum();
         let msg = Paragraph::new(message)
             .wrap(Wrap { trim: true })
-            .style(match self.result {
-                Some(Ok(_)) => theme::accent_bold(),
-                Some(Err(_)) => theme::rose_bold(),
-                _ => theme::muted_style(),
+            .style(if self.storage_error.is_some() {
+                theme::rose_bold()
+            } else if container_mode {
+                theme::amber_bold()
+            } else {
+                match self.result {
+                    Some(Ok(_)) => theme::accent_bold(),
+                    Some(Err(_)) => theme::rose_bold(),
+                    _ => theme::muted_style(),
+                }
             });
         let form_height = if editable { 5 } else { 0 };
         let height = (lines + form_height + 4).min(area.height);
@@ -272,6 +283,8 @@ impl Dialog {
                     false,
                 );
             }
+        } else if container_mode {
+            // In containers, Privy credentials come from encrypted Platform Variables.
         } else if self.verified.is_some() {
             ui::action(
                 frame,
