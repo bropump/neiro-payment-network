@@ -22,10 +22,75 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
-  build-and-sign:
-    name: Build, push, and Cosign-sign multi-arch image
+  build:
+    name: Build native ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Compute lowercase image name
+        id: image
+        run: |
+          OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          echo "name=${REGISTRY}/${OWNER_LOWER}/npn-operator" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.platform }} image by digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./operator
+          file: ./operator/Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: Export image digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.push.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-and-sign:
+    name: Merge multi-arch manifest & Cosign sign
+    needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
@@ -42,8 +107,12 @@ jobs:
           OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
           echo "name=${REGISTRY}/${OWNER_LOWER}/npn-operator" >> "$GITHUB_OUTPUT"
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -68,18 +137,24 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and push multi-arch operator image
-        id: push
-        uses: docker/build-push-action@v6
-        with:
-          context: ./operator
-          file: ./operator/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Create and push merged multi-arch manifest
+        id: merge
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
+          done <<< "$TAGS"
+          DIGEST_REFS=()
+          for f in /tmp/digests/*; do
+            DIGEST_REFS+=("${IMAGE_NAME}@sha256:$(basename "$f")")
+          done
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_REFS[@]}"
+          MANIFEST_DIGEST="$(docker buildx imagetools inspect "${IMAGE_NAME}:latest" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "digest=${MANIFEST_DIGEST}" >> "$GITHUB_OUTPUT"
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v3
@@ -87,7 +162,7 @@ jobs:
       - name: Sign published multi-arch digest with keyless Sigstore OIDC
         env:
           IMAGE_NAME: ${{ steps.image.outputs.name }}
-          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.merge.outputs.digest }}
         run: |
           set -euo pipefail
           cosign sign --yes "${IMAGE_NAME}@${IMAGE_DIGEST}"
@@ -95,11 +170,11 @@ jobs:
       - name: Write job summary
         env:
           IMAGE_NAME: ${{ steps.image.outputs.name }}
-          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          IMAGE_DIGEST: ${{ steps.merge.outputs.digest }}
         run: |
           {
             echo "### Published NPN Operator Image"
             echo "- Image: \`${IMAGE_NAME}@${IMAGE_DIGEST}\`"
-            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
+            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\` (native runners)"
             echo "- Signing: Keyless Sigstore OIDC (Cosign)"
           } >> "$GITHUB_STEP_SUMMARY"
