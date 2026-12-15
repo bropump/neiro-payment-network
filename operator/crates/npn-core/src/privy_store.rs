@@ -306,14 +306,18 @@ pub fn activate(root: &Path, address: Pubkey, source: Source, c: &Credentials) -
     }
     if let Some((entry, bytes)) = native {
         if let Err(error) = entry.set_secret(&bytes) {
-            // Keep the marker if the OS could have saved the credential before reporting failure.
+            let in_container = std::env::var_os("NPN_CONTAINER").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+            // Keep the marker on desktops if the OS could have saved the credential before reporting failure;
+            // in containers without an OS keyring, always roll back the newly created marker.
             if existing.is_none()
-                && matches!(
-                    entry.delete_credential(),
-                    Ok(()) | Err(keyring::Error::NoEntry)
-                )
+                && (in_container
+                    || matches!(
+                        entry.delete_credential(),
+                        Ok(()) | Err(keyring::Error::NoEntry)
+                    ))
             {
-                fs::remove_file(&marker)?;
+                let _ = fs::remove_file(&marker);
             }
             return Err(error)
                 .context("Could not save credentials in the operating system credential store");
@@ -362,7 +366,9 @@ pub fn disconnect(root: &Path) -> Result<()> {
     let Some(choice) = saved(root)? else {
         return Ok(());
     };
-    if choice.source == Source::Keyring {
+    let in_container =
+        std::env::var_os("NPN_CONTAINER").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if choice.source == Source::Keyring && !in_container {
         match entry(root, choice.address)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => {}
             Err(e) => {
