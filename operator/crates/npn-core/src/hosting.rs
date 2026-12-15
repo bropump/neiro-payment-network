@@ -285,14 +285,7 @@ fn reply(status: StatusCode, body: Value) -> Reply {
 
 async fn handle(req: Request<Incoming>, rt: Arc<RelayRuntime>) -> Result<Reply, Infallible> {
     if *req.method() == Method::GET && req.uri().path() == "/health" {
-        return Ok(reply(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "protocol": "npn-kora/1",
-                "node": rt.node_key.pubkey().to_string(),
-            }),
-        ));
+        return Ok(reply(StatusCode::OK, json!({ "ok": true })));
     }
     let endpoint = rt.direct_endpoint.read().await.clone();
     let Some(endpoint) = endpoint else {
