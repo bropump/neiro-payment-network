@@ -325,16 +325,17 @@ async fn choose_gcp(name: &str, expected: Option<solana_sdk::pubkey::Pubkey>) ->
 async fn choose_privy(expect_address: Option<solana_sdk::pubkey::Pubkey>) -> Result<solana_sdk::pubkey::Pubkey> {
     use npn_core::privy_store::{self, Credentials, Source};
     let root = data_dir()?;
-    let (credential, source) = if std::env::var_os(privy_store::FILE_ENV).is_some() {
-        (privy_store::service_file()?, Source::ServiceFile)
+    let (credential, use_encrypted) = if std::env::var_os(privy_store::FILE_ENV).is_some() {
+        (privy_store::service_file()?, None)
     } else {
         ensure!(io::stdin().is_terminal(), "Mount your service credential using NPN_PRIVY_CREDENTIALS_FILE");
-        (Credentials {
+        let creds = Credentials {
             app_id: secret(tr("Privy App ID: "))?.to_string(),
             app_secret: secret(tr("Full-access App Secret (hidden): "))?.to_string(),
             wallet_id: secret(tr("Privy Wallet ID: "))?.to_string(),
             auth_key: secret(tr("Wallet authorization key, if required (hidden): "))?.to_string(),
-        }, Source::Keyring)
+        };
+        (creds, Some(is_container()))
     };
     let address = credential.verify().await?;
     if let Some(expected) = expect_address {
@@ -346,7 +347,23 @@ async fn choose_privy(expect_address: Option<solana_sdk::pubkey::Pubkey>) -> Res
         let mut answer = String::new(); io::stdin().read_line(&mut answer)?;
         ensure!(matches!(answer.trim(), "Y" | "y"), tr("Wallet selection canceled"));
     }
-    privy_store::activate(&root,address,source,&credential)?;
+    match use_encrypted {
+        None => privy_store::activate(&root, address, Source::ServiceFile, &credential)?,
+        Some(true) => {
+            let node = installation_key(true)?;
+            privy_store::activate_encrypted(&root, address, &node, &credential)?;
+        }
+        Some(false) => {
+            if let Err(e) = privy_store::activate(&root, address, Source::Keyring, &credential) {
+                if let Ok(node) = installation_key(false) {
+                    let _ = privy_store::disconnect(&root);
+                    privy_store::activate_encrypted(&root, address, &node, &credential)?;
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
     Ok(address)
 }
 
@@ -569,6 +586,19 @@ async fn spawn_standby_http(port: u16) -> Result<(tokio::task::JoinHandle<()>, s
     Ok((handle, bound))
 }
 
+fn tui_reloading_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("tui-reloading"))
+}
+
+fn tui_reloading_active() -> bool {
+    let Ok(path) = tui_reloading_path() else { return false; };
+    let Ok(meta) = fs::metadata(&path) else { return false; };
+    let Ok(modified) = meta.modified() else { return false; };
+    modified
+        .elapsed()
+        .is_ok_and(|age| age < std::time::Duration::from_secs(10))
+}
+
 fn lock_is_held() -> bool {
     let Ok(lock) = run_lock() else { return false; };
     match lock.try_lock_exclusive() {
@@ -580,6 +610,75 @@ fn lock_is_held() -> bool {
     }
 }
 
+#[cfg(unix)]
+async fn request_daemon_yield(sock: &Path) -> bool {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let Ok(Ok(stream)) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::UnixStream::connect(sock),
+    )
+    .await
+    else {
+        return false;
+    };
+    let (reader, mut writer) = stream.into_split();
+    if writer.write_all(b"yield\n").await.is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    let mut br = BufReader::new(reader);
+    tokio::time::timeout(std::time::Duration::from_secs(2), br.read_line(&mut line))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_some_and(|_| line.starts_with("ok:"))
+}
+
+#[cfg(unix)]
+async fn wait_for_interactive_and_reexec() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
+    // Phase A: wait up to 3s for interactive `npn` to grab operator.lock
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if lock_is_held() {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+    }
+
+    // Phase B: stay paused while interactive TUI holds lock or is mid-reload
+    let mut free_ticks: u8 = 0;
+    loop {
+        if lock_is_held() || tui_reloading_active() {
+            free_ticks = 0;
+        } else {
+            free_ticks += 1;
+            if free_ticks >= 2 {
+                break;
+            }
+        }
+        tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+        }
+    }
+
+    eprintln!("Interactive TUI exited — resuming background daemon.");
+    let err = std::process::Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    Err(err).context("Could not resume background daemon after interactive TUI")
+}
+
 async fn run_paas_standby(missing: &[&str]) -> Result<()> {
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -589,6 +688,7 @@ async fn run_paas_standby(missing: &[&str]) -> Result<()> {
     let (mut server, bound) = spawn_standby_http(port).await?;
     let mut server_active = true;
     let mut saw_interactive = false;
+    let mut free_ticks: u8 = 0;
     eprintln!("NPN Operator standby mode on http://{bound} — setup required.");
     eprintln!("Missing: {}", missing.join(", "));
     eprintln!("Set encrypted platform variables (NPN_RPC_URL + Google Cloud KMS or Privy),");
@@ -604,7 +704,8 @@ async fn run_paas_standby(missing: &[&str]) -> Result<()> {
                 return Ok(());
             }
             _ = tick.tick() => {
-                if lock_is_held() {
+                if lock_is_held() || tui_reloading_active() {
+                    free_ticks = 0;
                     if server_active {
                         server.abort();
                         let _ = (&mut server).await;
@@ -613,6 +714,10 @@ async fn run_paas_standby(missing: &[&str]) -> Result<()> {
                         eprintln!("Interactive setup detected — released standby port {port}.");
                     }
                 } else if saw_interactive {
+                    free_ticks += 1;
+                    if free_ticks < 2 {
+                        continue;
+                    }
                     // Interactive TUI exited; re-exec daemon so any newly saved config/wallet activates immediately.
                     #[cfg(unix)]
                     {
@@ -687,7 +792,11 @@ async fn publish_status(b:&EngineHandle) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn spawn_control_socket(backend: EngineHandle, path: PathBuf) -> Option<tokio::task::JoinHandle<()>> {
+fn spawn_control_socket(
+    backend: EngineHandle,
+    path: PathBuf,
+    yield_notify: std::sync::Arc<tokio::sync::Notify>,
+) -> Option<tokio::task::JoinHandle<()>> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let _ = fs::remove_file(&path);
@@ -700,12 +809,17 @@ fn spawn_control_socket(backend: EngineHandle, path: PathBuf) -> Option<tokio::t
                 continue;
             };
             let b = backend.clone();
+            let yield_tx = yield_notify.clone();
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.into_split();
                 let mut line = String::new();
                 let mut br = BufReader::new(reader);
                 if br.read_line(&mut line).await.is_ok() {
                     let resp = match line.trim() {
+                        "yield" => {
+                            yield_tx.notify_one();
+                            "ok:yielding\n".to_owned()
+                        }
                         "refresh" => match b.send(npn_core::EngineCommand::RefreshBalances) {
                             Ok(()) => "ok:refreshing\n".to_owned(),
                             Err(e) => format!("err:{e}\n"),
@@ -963,7 +1077,19 @@ async fn main() -> Result<()> {
                     privy_store::use_local(&root)?;
                     println!("Selected local wallet {wallet}");
                 }
-                WalletAction::UsePrivy => println!("Selected Privy wallet {}",privy_store::resume(&root).await?),
+                WalletAction::UsePrivy => {
+                    let needs_node = privy_store::saved(&root)?
+                        .is_some_and(|s| s.source == privy_store::Source::EncryptedFile);
+                    let node = if needs_node {
+                        Some(installation_key(portable_profile(file))?)
+                    } else {
+                        None
+                    };
+                    println!(
+                        "Selected Privy wallet {}",
+                        privy_store::resume_with_node(&root, node.as_deref()).await?
+                    );
+                }
                 WalletAction::List => {
                     let book=npn_core::wallet_directory::LocalWallets::read(&root)?;
                     let (addresses,chosen) = if let Some(path)=file {
@@ -1015,13 +1141,30 @@ async fn main() -> Result<()> {
     ensure!(daemon || (io::stdin().is_terminal() && io::stdout().is_terminal()),"Use 'npn start --daemon' outside a terminal");
     let lock=run_lock()?;
     if let Err(lock_err) = lock.try_lock_exclusive() {
-        if !daemon && snapshot_path()?.try_exists()? {
-            let mut cfg = OperatorConfig::load().unwrap_or_default();
-            let _ = apply_paas_hosting(&mut cfg);
-            return tui::watch(&snapshot_path()?, &control_socket_path()?, cfg).await;
+        let mut acquired = false;
+        #[cfg(unix)]
+        if !daemon {
+            let sock = control_socket_path()?;
+            if sock.try_exists().unwrap_or(false) && request_daemon_yield(&sock).await {
+                for _ in 0..60 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if lock.try_lock_exclusive().is_ok() {
+                        acquired = true;
+                        break;
+                    }
+                }
+            }
         }
-        return Err(lock_err).context(tr("Another operator is already running"));
+        if !acquired {
+            if !daemon && snapshot_path()?.try_exists()? {
+                let mut cfg = OperatorConfig::load().unwrap_or_default();
+                let _ = apply_paas_hosting(&mut cfg);
+                return tui::watch(&snapshot_path()?, &control_socket_path()?, cfg).await;
+            }
+            return Err(lock_err).context(tr("Another operator is already running"));
+        }
     }
+    let _ = fs::remove_file(tui_reloading_path()?);
     let _=fs::remove_file(status_path()?);
     let _=fs::remove_file(snapshot_path()?);
     let mut cfg=OperatorConfig::load()?;
@@ -1032,6 +1175,15 @@ async fn main() -> Result<()> {
     let root = data_dir()?;
     bootstrap_gcp_credentials()?;
     let mut remote = npn_core::privy_store::selected(&root)?;
+    // Clean up any stale desktop-keyring Privy marker inside containers (no D-Bus keyring exists).
+    if is_container()
+        && remote
+            .as_ref()
+            .is_some_and(|s| s.source == npn_core::privy_store::Source::Keyring)
+    {
+        let _ = npn_core::privy_store::disconnect(&root);
+        remote = npn_core::privy_store::selected(&root)?;
+    }
     let mut local = None;
     if remote.is_none() {
         if let Some(bootstrapped) = bootstrap_paas_signer(&root).await? {
@@ -1097,17 +1249,39 @@ async fn main() -> Result<()> {
                 local = Some(first_run_local(file,&choice)?);
             }
         }
+        let node_key = match unlocked_node {
+            Some(key) => key,
+            None => match installation_key(portable) {
+                Ok(key) => key,
+                Err(e) if daemon && is_container() => {
+                    eprintln!("Installation key is passphrase-locked ({e}) — entering standby mode.");
+                    drop(lock);
+                    return run_paas_standby(&[
+                        "NPN_NODE_PASSPHRASE (or connect via SSH and run `npn` to unlock)",
+                    ])
+                    .await;
+                }
+                Err(e) => return Err(e),
+            },
+        };
         let (signer, recovery) = match remote {
-            Some(choice) => (npn_core::privy_store::signer(&root,&choice).await?, None),
+            Some(choice) => match npn_core::privy_store::signer_with_node(&root, &choice, Some(&node_key)).await {
+                Ok(s) => (s, None),
+                Err(e) if daemon && is_container() => {
+                    eprintln!("Remote wallet not ready for unattended boot ({e}) — entering standby mode.");
+                    drop(lock);
+                    return run_paas_standby(&[
+                        "remote wallet unlock (connect via SSH and run `npn`)",
+                    ])
+                    .await;
+                }
+                Err(e) => return Err(e),
+            },
             None => {
                 let w = local.context("No operator wallet selected")?;
                 let recovery=(!daemon).then(|| tui::app::RecoveryWallet::from_storage(&w, file.map(Path::to_owned)));
                 (w.keypair().into(), recovery)
             }
-        };
-        let node_key = match unlocked_node {
-            Some(key) => key,
-            None => installation_key(portable)?,
         };
         if cfg.migrate_rpc(&node_key, portable)? { cfg.save()?; }
         cfg.unlock_rpc(&node_key)?;
@@ -1149,15 +1323,32 @@ async fn main() -> Result<()> {
         }
     });
     #[cfg(unix)]
+    let yield_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    #[cfg(unix)]
     let control_task = if daemon {
-        spawn_control_socket(backend.clone(), control_socket_path()?)
+        spawn_control_socket(backend.clone(), control_socket_path()?, yield_notify.clone())
     } else {
         None
     };
-    let outcome=if daemon {
-        println!("Operator {}\nRelay {}",backend.snapshot().pubkey,backend.snapshot().relay_url);
-        shutdown_signal().await.map(|_| false)
-    }else{
+    let mut yielded_to_tui = false;
+    let outcome = if daemon {
+        println!("Operator {}\nRelay {}", backend.snapshot().pubkey, backend.snapshot().relay_url);
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                res = shutdown_signal() => res.map(|_| false),
+                _ = yield_notify.notified() => {
+                    eprintln!("Interactive TUI connected — yielding daemon lock and port.");
+                    yielded_to_tui = true;
+                    Ok(false)
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            shutdown_signal().await.map(|_| false)
+        }
+    } else {
         tui::run(&backend, recovery, cfg, file).await
     };
     #[cfg(unix)]
@@ -1170,7 +1361,17 @@ async fn main() -> Result<()> {
     backend.shutdown().await?;
     let _ = fs::remove_file(status_path()?);
     let _ = fs::remove_file(snapshot_path()?);
+    #[cfg(unix)]
+    if yielded_to_tui {
+        drop(backend);
+        drop(lock);
+        return wait_for_interactive_and_reexec().await;
+    }
+    let _ = yielded_to_tui;
     if outcome? {
+        if !daemon {
+            let _ = npn_core::config::write_secure_file(&tui_reloading_path()?, b"1");
+        }
         drop(lock);
         drop(backend);
         #[cfg(unix)]

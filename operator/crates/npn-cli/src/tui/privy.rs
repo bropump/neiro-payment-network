@@ -78,7 +78,7 @@ impl Dialog {
         self.fields[..3].iter().all(|f| !f.is_empty())
     }
 
-    pub fn key(&mut self, key: KeyCode) {
+    pub fn key(&mut self, key: KeyCode, node_key: Option<&solana_sdk::signature::Keypair>) {
         if self.active.is_some() {
             if key == KeyCode::Char('d') {
                 self.confirm_disconnect = true;
@@ -94,9 +94,28 @@ impl Dialog {
         if let (KeyCode::Enter, Some(Ok(address)), Some(verified)) =
             (key, &self.result, &self.verified)
         {
-            match npn_core::data_dir()
-                .and_then(|root| privy_store::activate(&root, *address, Source::Keyring, verified))
-            {
+            let in_container = std::env::var_os("NPN_CONTAINER").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+            let saved = npn_core::data_dir().and_then(|root| {
+                if in_container {
+                    let node = node_key
+                        .ok_or_else(|| anyhow::anyhow!("Installation key is not unlocked"))?;
+                    privy_store::activate_encrypted(&root, *address, node, verified)
+                } else {
+                    match privy_store::activate(&root, *address, Source::Keyring, verified) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            if let Some(node) = node_key {
+                                let _ = privy_store::disconnect(&root);
+                                privy_store::activate_encrypted(&root, *address, node, verified)
+                            } else {
+                                Err(e)
+                            }
+                        }
+                    }
+                }
+            });
+            match saved {
                 Ok(()) => {
                     self.verified = None;
                     self.restart = true;
@@ -179,13 +198,10 @@ impl Dialog {
             frame.render_widget(Paragraph::new(tr("Enlarge the terminal or press Esc.")), inner);
             return;
         }
-        let container_mode = std::env::var_os("NPN_CONTAINER").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-            && self.active.is_none();
-        let editable = !container_mode && self.editable();
-        let message = if container_mode {
-            "Containers have no OS Keychain — NPN never writes Privy secrets to disk.\n\nAdd NPN_PRIVY_APP_ID, NPN_PRIVY_APP_SECRET, and NPN_PRIVY_WALLET_ID (plus optional NPN_PRIVY_AUTH_KEY) in Railway / Bunny encrypted Variables, then redeploy.".into()
-        } else if let Some(error) = &self.storage_error {
+        let in_container = std::env::var_os("NPN_CONTAINER").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let editable = self.editable();
+        let message = if let Some(error) = &self.storage_error {
             error.clone()
         } else if let Some(address) = self.active {
             if self.confirm_disconnect {
@@ -195,6 +211,7 @@ impl Dialog {
             }
         } else {
             match &self.result {
+            Some(Ok(address)) if in_container => format!("Signature verified\n{address}\nUse wallet saves encrypted credentials (AES-256-GCM) and restarts NPN with this address."),
             Some(Ok(address)) => localized!("Signature verified\n{address}\nUse wallet saves credentials in the OS credential store and restarts NPN with this address.", address),
             Some(Err(error)) => error.clone(),
             None if self.task.is_some() => tr("Contacting Privy and checking the signature…").into(),
@@ -213,8 +230,6 @@ impl Dialog {
             .wrap(Wrap { trim: true })
             .style(if self.storage_error.is_some() {
                 theme::rose_bold()
-            } else if container_mode {
-                theme::amber_bold()
             } else {
                 match self.result {
                     Some(Ok(_)) => theme::accent_bold(),
@@ -283,8 +298,6 @@ impl Dialog {
                     false,
                 );
             }
-        } else if container_mode {
-            // In containers, Privy credentials come from encrypted Platform Variables.
         } else if self.verified.is_some() {
             ui::action(
                 frame,
@@ -348,8 +361,8 @@ mod tests {
     fn pasting_a_credential_replaces_the_old_value_on_retry() {
         let mut d = Dialog::default();
         d.focus(1);
-        d.key(KeyCode::Char('x'));
-        d.key(KeyCode::Char('y'));
+        d.key(KeyCode::Char('x'), None);
+        d.key(KeyCode::Char('y'), None);
         assert_eq!(d.fields[1].as_str(), "xy");
         d.result = Some(Err("Wallet lookup failed (HTTP 401).".into()));
         d.paste("   corrected-secret\n");
@@ -388,7 +401,7 @@ mod tests {
             assert!(!out.contains("secret-do-not-display") && !out.contains("auth-do-not-display"));
             assert!(hit.has_action(KeyCode::Enter));
             d.focus(1);
-            d.key(KeyCode::Delete);
+            d.key(KeyCode::Delete, None);
             assert!(!d.ready());
             d.paste("multi\nline");
             assert!(!d.ready());

@@ -3,17 +3,21 @@ use crate::{
     config::{ensure_secure_dir, write_secure_file},
     operator_signer::OperatorSigner,
 };
-use anyhow::{ensure, Context, Result};
+use aes_gcm::{aead::Aead, Nonce};
+use anyhow::{anyhow, ensure, Context, Result};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_keychain::SolanaSigner;
-use solana_sdk::pubkey::Pubkey;
+use solana_sdk::{pubkey::Pubkey, signature::Keypair};
 use std::{fs, path::Path};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 const SAVED_GCP: &str = "saved-gcp-wallet.json";
 const PARKED: &str = "saved-privy-wallet.json";
 const MARKER: &str = "privy-wallet.json";
+const ENCRYPTED_CREDS: &str = "privy-credentials.enc";
+const PRIVY_CIPHER_CTX: &[u8] = b"NPN-Operator Privy credentials v1";
 pub const FILE_ENV: &str = "NPN_PRIVY_CREDENTIALS_FILE";
 
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
@@ -47,12 +51,13 @@ impl Credentials {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Keyring,
     ServiceFile,
     GoogleCloud,
+    EncryptedFile,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,8 +177,12 @@ pub fn select_gcp(root: &Path, address: Pubkey) -> Result<()> {
 }
 
 pub async fn verify_saved(root: &Path) -> Result<Pubkey> {
+    verify_saved_with_node(root, None).await
+}
+
+pub async fn verify_saved_with_node(root: &Path, node: Option<&Keypair>) -> Result<Pubkey> {
     let choice = saved(root)?.context("Connect a Privy wallet first")?;
-    signer(root, &choice).await?;
+    signer_with_node(root, &choice, node).await?;
     Ok(choice.address)
 }
 
@@ -186,9 +195,79 @@ pub fn select_verified(root: &Path, address: Pubkey) -> Result<()> {
 }
 
 pub async fn resume(root: &Path) -> Result<Pubkey> {
-    let address = verify_saved(root).await?;
+    resume_with_node(root, None).await
+}
+
+pub async fn resume_with_node(root: &Path, node: Option<&Keypair>) -> Result<Pubkey> {
+    let address = verify_saved_with_node(root, node).await?;
     select_verified(root, address)?;
     Ok(address)
+}
+
+fn encrypt_credentials(node: &Keypair, c: &Credentials) -> Result<Vec<u8>> {
+    let plain = Zeroizing::new(serde_json::to_vec(c)?);
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let mut data = nonce.to_vec();
+    data.extend(
+        crate::prices::credential_cipher(node, PRIVY_CIPHER_CTX)?
+            .encrypt(Nonce::from_slice(&nonce), plain.as_slice())
+            .map_err(|_| anyhow!("Could not encrypt Privy credentials"))?,
+    );
+    Ok(data)
+}
+
+fn decrypt_credentials(node: &Keypair, data: &[u8]) -> Result<Credentials> {
+    ensure!(data.len() > 28 && data.len() <= 32768, "Invalid encrypted Privy credentials");
+    let plain = Zeroizing::new(
+        crate::prices::credential_cipher(node, PRIVY_CIPHER_CTX)?
+            .decrypt(Nonce::from_slice(&data[..12]), &data[12..])
+            .map_err(|_| anyhow!("Could not decrypt saved Privy credentials with this installation key"))?,
+    );
+    Credentials::decode(&plain)
+}
+
+/// Save Privy credentials encrypted at rest (AES-256-GCM bound to the installation key, 0600)
+/// for containers, VPS, and headless servers where no OS keyring daemon is available.
+pub fn activate_encrypted(
+    root: &Path,
+    address: Pubkey,
+    node: &Keypair,
+    c: &Credentials,
+) -> Result<()> {
+    ensure_secure_dir(root)?;
+    let active = selected(root)?;
+    let active_cloud = active
+        .as_ref()
+        .is_some_and(|s| s.source == Source::GoogleCloud);
+    let existing = active.filter(|s| s.source != Source::GoogleCloud);
+    if let Some(old) = &existing {
+        ensure!(
+            old.address == address && old.source == Source::EncryptedFile,
+            "Disconnect the active Privy wallet before selecting a different one."
+        );
+    }
+    ensure!(
+        !root.join(PARKED).try_exists()?,
+        "Use the saved Privy wallet or forget its connection first"
+    );
+    let marker = root.join(if active_cloud { PARKED } else { MARKER });
+    let sealed = encrypt_credentials(node, c)?;
+    write_secure_file(&root.join(ENCRYPTED_CREDS), &sealed)?;
+    if existing.is_none() {
+        write_secure_file(
+            &marker,
+            &serde_json::to_vec(&Selection {
+                address,
+                source: Source::EncryptedFile,
+                key_version: None,
+            })?,
+        )?;
+    }
+    if active_cloud {
+        switch_remote(root, PARKED)?;
+    }
+    Ok(())
 }
 
 fn entry(root: &Path, address: Pubkey) -> Result<keyring::Entry> {
@@ -330,6 +409,14 @@ pub fn activate(root: &Path, address: Pubkey, source: Source, c: &Credentials) -
 }
 
 pub async fn signer(root: &Path, choice: &Selection) -> Result<OperatorSigner> {
+    signer_with_node(root, choice, None).await
+}
+
+pub async fn signer_with_node(
+    root: &Path,
+    choice: &Selection,
+    node: Option<&Keypair>,
+) -> Result<OperatorSigner> {
     let c = match choice.source {
         Source::Keyring => {
             let bytes =
@@ -339,6 +426,12 @@ pub async fn signer(root: &Path, choice: &Selection) -> Result<OperatorSigner> {
             Credentials::decode(&bytes)?
         }
         Source::ServiceFile => service_file()?,
+        Source::EncryptedFile => {
+            let node = node.context("Unlock the installation key to open the saved Privy wallet")?;
+            let sealed = fs::read(root.join(ENCRYPTED_CREDS))
+                .context("Encrypted Privy credentials file is missing. Reconnect Privy in Manage Wallets.")?;
+            decrypt_credentials(node, &sealed)?
+        }
         Source::GoogleCloud => {
             let name = choice
                 .key_version
@@ -377,6 +470,9 @@ pub fn disconnect(root: &Path) -> Result<()> {
                 )
             }
         }
+    }
+    if choice.source == Source::EncryptedFile {
+        let _ = fs::remove_file(root.join(ENCRYPTED_CREDS));
     }
     let marker = if selected(root)?.is_some_and(|s| s.source != Source::GoogleCloud) {
         MARKER
@@ -485,6 +581,30 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(!err.contains("private-input"));
+    }
+
+    #[test]
+    fn encrypted_file_roundtrip_rejects_wrong_node_and_cleans_up_on_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let node = Keypair::new();
+        let wrong_node = Keypair::new();
+        let address = Pubkey::new_unique();
+        activate_encrypted(root, address, &node, &credentials()).unwrap();
+        let sel = selected(root).unwrap().unwrap();
+        assert_eq!(sel.address, address);
+        assert_eq!(sel.source, Source::EncryptedFile);
+        let sealed = fs::read(root.join(ENCRYPTED_CREDS)).unwrap();
+        assert!(!String::from_utf8_lossy(&sealed).contains("test-secret-060"));
+        assert!(decrypt_credentials(&wrong_node, &sealed).is_err());
+        let opened = decrypt_credentials(&node, &sealed).unwrap();
+        assert_eq!(opened.app_id, "fixture-app");
+        assert_eq!(opened.app_secret, "test-secret-060");
+        assert_eq!(opened.wallet_id, "fixture-id");
+        assert_eq!(opened.auth_key, "test-auth-060");
+        disconnect(root).unwrap();
+        assert!(selected(root).unwrap().is_none());
+        assert!(!root.join(ENCRYPTED_CREDS).exists());
     }
 
     #[test]

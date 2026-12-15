@@ -9,11 +9,10 @@ use crate::language::tr;
 use anyhow::{anyhow, Context, Result};
 use crossterm::{
     event::{
-        self, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseEventKind,
+        self, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
-    terminal::{enable_raw_mode, EnterAlternateScreen},
+    terminal::enable_raw_mode,
 };
 use npn_core::{
     config::OperatorConfig,
@@ -119,7 +118,7 @@ impl WalletOption {
                 "Hardware-backed Ed25519 signing (~$0.06/mo). Private key never touches this server."
             }
             Self::Privy if is_container => {
-                "Managed Privy server wallet. On Railway/Bunny, set NPN_PRIVY_APP_ID, NPN_PRIVY_APP_SECRET & NPN_PRIVY_WALLET_ID in Variables."
+                "Connect a Privy server wallet (saved encrypted with AES-256-GCM on /data, or via platform Variables)."
             }
             Self::Privy => "Connect an existing Solana wallet managed by Privy (saved in OS Keychain).",
             #[cfg(target_os = "macos")]
@@ -721,83 +720,48 @@ fn render_wizard(
             verified,
             error,
         } => {
-            if is_container {
-                let [heading, body] = Layout::vertical([
-                    Constraint::Length(2),
-                    Constraint::Fill(1),
-                ])
-                .areas(content_area);
+            let [heading, f0, f1, f2, f3, status_row] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Fill(1),
+            ])
+            .areas(content_area);
+            frame.render_widget(
+                Paragraph::new("Connect Privy server wallet").style(theme::strong()),
+                heading,
+            );
+            render_input_box(frame, f0, "Privy App ID", &fields[0], *active_field == 0, "cl...");
+            render_input_box(frame, f1, "Privy App Secret", &masked(&fields[1], 28), *active_field == 1, "hidden");
+            render_input_box(frame, f2, "Privy Wallet ID", &fields[2], *active_field == 2, "wallet id");
+            render_input_box(frame, f3, "Auth Key (optional)", &masked(&fields[3], 28), *active_field == 3, "optional");
+            if *verifying {
                 frame.render_widget(
-                    Paragraph::new("Privy on Railway / Bunny / Docker").style(theme::strong()),
-                    heading,
+                    Paragraph::new(format!("{} Verifying Privy wallet…", theme::spinner(tick)))
+                        .style(theme::sky_bold()),
+                    status_row,
                 );
+            } else if let Some((addr, _)) = verified {
                 frame.render_widget(
-                    Paragraph::new(vec![
-                        Line::styled(
-                            "Containers don't have an OS Keychain, so NPN refuses to save Privy API secrets to disk.",
-                            theme::amber_bold(),
-                        ),
-                        Line::raw(""),
-                        Line::styled(
-                            "Set these encrypted Variables in Railway / Bunny and redeploy:",
-                            theme::strong(),
-                        ),
-                        Line::styled("  NPN_PRIVY_APP_ID", theme::sky_bold()),
-                        Line::styled("  NPN_PRIVY_APP_SECRET", theme::sky_bold()),
-                        Line::styled("  NPN_PRIVY_WALLET_ID", theme::sky_bold()),
-                        Line::styled("  NPN_PRIVY_AUTH_KEY   (optional)", theme::muted_style()),
-                    ])
-                    .wrap(Wrap { trim: true }),
-                    body,
+                    Paragraph::new(format!("✓ Verified Privy wallet: {addr} — press Enter to launch"))
+                        .style(theme::accent_bold()),
+                    status_row,
                 );
+            } else if let Some(err) = error {
                 frame.render_widget(
-                    Paragraph::new("[Esc] Back to wallet choices").style(theme::muted_style()),
-                    footer_row,
-                );
-            } else {
-                let [heading, f0, f1, f2, f3, status_row] = Layout::vertical([
-                    Constraint::Length(1),
-                    Constraint::Length(3),
-                    Constraint::Length(3),
-                    Constraint::Length(3),
-                    Constraint::Length(3),
-                    Constraint::Fill(1),
-                ])
-                .areas(content_area);
-                frame.render_widget(
-                    Paragraph::new("Connect Privy server wallet").style(theme::strong()),
-                    heading,
-                );
-                render_input_box(frame, f0, "Privy App ID", &fields[0], *active_field == 0, "cl...");
-                render_input_box(frame, f1, "Privy App Secret", &masked(&fields[1], 28), *active_field == 1, "hidden");
-                render_input_box(frame, f2, "Privy Wallet ID", &fields[2], *active_field == 2, "wallet id");
-                render_input_box(frame, f3, "Auth Key (optional)", &masked(&fields[3], 28), *active_field == 3, "optional");
-                if *verifying {
-                    frame.render_widget(
-                        Paragraph::new(format!("{} Verifying Privy wallet…", theme::spinner(tick)))
-                            .style(theme::sky_bold()),
-                        status_row,
-                    );
-                } else if let Some((addr, _)) = verified {
-                    frame.render_widget(
-                        Paragraph::new(format!("✓ Verified Privy wallet: {addr} — press Enter to launch"))
-                            .style(theme::accent_bold()),
-                        status_row,
-                    );
-                } else if let Some(err) = error {
-                    frame.render_widget(
-                        Paragraph::new(format!("! {err}"))
-                            .style(theme::rose_bold())
-                            .wrap(Wrap { trim: true }),
-                        status_row,
-                    );
-                }
-                frame.render_widget(
-                    Paragraph::new("[Tab] Next field    [Enter] Verify / Launch    [Esc] Back")
-                        .style(theme::muted_style()),
-                    footer_row,
+                    Paragraph::new(format!("! {err}"))
+                        .style(theme::rose_bold())
+                        .wrap(Wrap { trim: true }),
+                    status_row,
                 );
             }
+            frame.render_widget(
+                Paragraph::new("[Tab] Next field    [Enter] Verify / Launch    [Esc] Back")
+                    .style(theme::muted_style()),
+                footer_row,
+            );
         }
         Step::CreatedSummary {
             address,
@@ -908,24 +872,24 @@ fn finalize_with_wallet(
     })
 }
 
-fn finalize_with_remote(
-    mut cfg: OperatorConfig,
-    portable: bool,
-    pending_rpc: Option<&Zeroizing<String>>,
-    selection: privy_store::Selection,
-    signer: OperatorSigner,
-    passphrase: Option<&str>,
-) -> Result<OnboardingResult> {
-    let _ = selection;
-    let root = data_dir()?;
+fn load_remote_node_key(root: &Path, portable: bool, passphrase: Option<&str>) -> Result<Arc<Keypair>> {
     let node_pass = if let Some(p) = passphrase {
         Some(Zeroizing::new(p.to_owned()))
     } else if portable {
-        Some(crate::container_node_passphrase(&root)?)
+        Some(crate::container_node_passphrase(root)?)
     } else {
         None
     };
-    let node_key = npn_core::node::load_or_create(&root, node_pass.as_deref().map(|s| s.as_str()))?;
+    npn_core::node::load_or_create(root, node_pass.as_deref().map(|s| s.as_str()))
+}
+
+fn finalize_with_remote_node(
+    mut cfg: OperatorConfig,
+    portable: bool,
+    pending_rpc: Option<&Zeroizing<String>>,
+    signer: OperatorSigner,
+    node_key: Arc<Keypair>,
+) -> Result<OnboardingResult> {
     if let Some(rpc_url) = pending_rpc {
         cfg.set_rpc(rpc_url, if portable || cfg.rpc_is_encrypted() { Some(node_key.as_ref()) } else { None })?;
         cfg.save()?;
@@ -943,6 +907,20 @@ fn finalize_with_remote(
         recovery: None,
         node_key,
     })
+}
+
+fn finalize_with_remote(
+    cfg: OperatorConfig,
+    portable: bool,
+    pending_rpc: Option<&Zeroizing<String>>,
+    selection: privy_store::Selection,
+    signer: OperatorSigner,
+    passphrase: Option<&str>,
+) -> Result<OnboardingResult> {
+    let _ = selection;
+    let root = data_dir()?;
+    let node_key = load_remote_node_key(&root, portable, passphrase)?;
+    finalize_with_remote_node(cfg, portable, pending_rpc, signer, node_key)
 }
 
 fn edit_text(dst: &mut String, code: KeyCode, mods: KeyModifiers) {
@@ -1002,13 +980,8 @@ pub async fn run_onboarding(req: OnboardingRequest<'_>) -> Result<OnboardingResu
 
     enable_raw_mode()?;
     let mut out = io::stdout();
-    execute!(
-        out,
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste,
-        crossterm::cursor::Hide
-    )?;
+    super::enter_screen(&mut out, true)?;
+    execute!(out, EnableBracketedPaste)?;
     let _screen = Screen;
     let mut term = Terminal::new(CrosstermBackend::new(out))?;
     let mut hit = pointer::Pointer::default();
@@ -1047,14 +1020,18 @@ pub async fn run_onboarding(req: OnboardingRequest<'_>) -> Result<OnboardingResu
                     // Transition straight into Step 2 (or Unlock if wallet already exists on /data)
                     if remote.is_some() {
                         let choice = remote.take().unwrap();
-                        let signer = privy_store::signer(&root, &choice).await?;
-                        return finalize_with_remote(
+                        let node_key = load_remote_node_key(
+                            &root,
+                            portable,
+                            unlocked_node_pass.as_deref().map(|s| s.as_str()),
+                        )?;
+                        let signer = privy_store::signer_with_node(&root, &choice, Some(&node_key)).await?;
+                        return finalize_with_remote_node(
                             cfg,
                             portable,
                             pending_rpc.as_ref(),
-                            choice,
                             signer,
-                            unlocked_node_pass.as_deref().map(|s| s.as_str()),
+                            node_key,
                         );
                     } else if let Some(w) = local.take() {
                         return finalize_with_wallet(
@@ -1164,7 +1141,7 @@ pub async fn run_onboarding(req: OnboardingRequest<'_>) -> Result<OnboardingResu
                         *error = None;
                     }
                     Step::PrivyInput { fields, active_field, verifying, verified, error }
-                        if !*verifying && !is_container =>
+                        if !*verifying =>
                     {
                         fields[*active_field].zeroize();
                         fields[*active_field].push_str(&pasted);
@@ -1284,14 +1261,14 @@ pub async fn run_onboarding(req: OnboardingRequest<'_>) -> Result<OnboardingResu
                                 Ok(res) => return Ok(res),
                                 Err(e) if e.to_string() == "USE_REMOTE_UNLOCK" => {
                                     let choice = remote.take().unwrap();
-                                    let signer = privy_store::signer(&root, &choice).await?;
-                                    return finalize_with_remote(
+                                    let node_key = load_remote_node_key(&root, portable, Some(pass))?;
+                                    let signer = privy_store::signer_with_node(&root, &choice, Some(&node_key)).await?;
+                                    return finalize_with_remote_node(
                                         cfg,
                                         portable,
                                         pending_rpc.as_ref(),
-                                        choice,
                                         signer,
-                                        Some(pass),
+                                        node_key,
                                     );
                                 }
                                 Err(e) if e.to_string() == "NEED_WALLET_CHOOSE" => {
@@ -1588,15 +1565,6 @@ pub async fn run_onboarding(req: OnboardingRequest<'_>) -> Result<OnboardingResu
                         if *verifying {
                             continue;
                         }
-                        if is_container {
-                            if matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
-                                step = Step::WalletChoose {
-                                    selected: 0,
-                                    error: None,
-                                };
-                            }
-                            continue;
-                        }
                         match k.code {
                             KeyCode::Esc => {
                                 step = Step::WalletChoose {
@@ -1608,21 +1576,37 @@ pub async fn run_onboarding(req: OnboardingRequest<'_>) -> Result<OnboardingResu
                             KeyCode::BackTab | KeyCode::Up => *active_field = (*active_field + 3) % 4,
                             KeyCode::Enter => {
                                 if let Some((addr, creds)) = verified.take() {
-                                    privy_store::activate(
+                                    let node_key = load_remote_node_key(
                                         &root,
-                                        addr,
-                                        privy_store::Source::Keyring,
-                                        &creds,
+                                        portable,
+                                        unlocked_node_pass.as_deref().map(|s| s.as_str()),
                                     )?;
+                                    let save_res = if is_container || portable {
+                                        privy_store::activate_encrypted(&root, addr, &node_key, &creds)
+                                    } else {
+                                        privy_store::activate(
+                                            &root,
+                                            addr,
+                                            privy_store::Source::Keyring,
+                                            &creds,
+                                        )
+                                        .or_else(|_| {
+                                            let _ = privy_store::disconnect(&root);
+                                            privy_store::activate_encrypted(&root, addr, &node_key, &creds)
+                                        })
+                                    };
+                                    if let Err(e) = save_res {
+                                        *error = Some(e.to_string());
+                                        continue;
+                                    }
                                     let sel = privy_store::selected(&root)?.context("Missing Privy selection")?;
-                                    let signer = privy_store::signer(&root, &sel).await?;
-                                    return finalize_with_remote(
+                                    let signer = privy_store::signer_with_node(&root, &sel, Some(&node_key)).await?;
+                                    return finalize_with_remote_node(
                                         cfg,
                                         portable,
                                         pending_rpc.as_ref(),
-                                        sel,
                                         signer,
-                                        None,
+                                        node_key,
                                     );
                                 }
                                 let creds = privy_store::Credentials {

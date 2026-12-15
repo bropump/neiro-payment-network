@@ -12,8 +12,8 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
     Frame,
 };
-use solana_sdk::pubkey::Pubkey;
-use std::path::PathBuf;
+use solana_sdk::{pubkey::Pubkey, signature::Keypair};
+use std::{path::PathBuf, sync::Arc};
 use tokio::task::JoinHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,7 +169,7 @@ impl Picker {
         Ok(())
     }
 
-    pub fn navigate(&mut self, key: KeyCode) -> Result<()> {
+    pub fn navigate(&mut self, key: KeyCode, node_key: Option<Arc<Keypair>>) -> Result<()> {
         if self.switching.is_some() {
             return Ok(());
         }
@@ -213,7 +213,7 @@ impl Picker {
                         }
                         Provider::Privy => {
                             self.switching = Some(tokio::spawn(async move {
-                                privy_store::verify_saved(&root).await
+                                privy_store::verify_saved_with_node(&root, node_key.as_deref()).await
                             }));
                             self.status = tr("Connecting to Privy…").into();
                         }
@@ -402,7 +402,7 @@ mod tests {
             restart: false,
         };
         picker.focus(1);
-        picker.navigate(KeyCode::Enter).unwrap();
+        picker.navigate(KeyCode::Enter, None).unwrap();
         assert!(picker.review && !picker.restart);
         for (width, height) in [(80, 24), (42, 17)] {
             let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -428,7 +428,7 @@ mod tests {
             }
             assert!(pointer.has_action(HitAction::WalletRow(1)));
         }
-        picker.navigate(KeyCode::Up).unwrap();
+        picker.navigate(KeyCode::Up, None).unwrap();
         assert!(!picker.review && !picker.restart);
     }
 }

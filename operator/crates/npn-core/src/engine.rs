@@ -150,6 +150,7 @@ pub struct EngineHandle {
     pub confirmer: Arc<WsTransactionConfirmer>,
     pub swap: crate::swap::SwapService,
     pub withdrawal: crate::withdrawal::WithdrawalService,
+    node_key: Arc<Keypair>,
     state: Arc<Mutex<EngineSnapshot>>,
     started_at: Instant,
     events: broadcast::Sender<EngineEvent>,
@@ -282,7 +283,7 @@ impl EngineHandle {
         let relay_rt = Arc::new(RelayRuntime {
             wallet: operator_signer.clone(),
             membership: Arc::downgrade(&state),
-            node_key,
+            node_key: node_key.clone(),
             relay_origin: tokio::sync::RwLock::new(relay_origin),
             registry_rpc: Arc::new(RpcClient::new_sender(route.clone(),RpcClientConfig::with_commitment(CommitmentConfig::finalized()))),
             direct_endpoint: tokio::sync::RwLock::new(None),
@@ -729,12 +730,17 @@ impl EngineHandle {
             confirmer,
             swap,
             withdrawal,
+            node_key,
             state,
             started_at,
             events,
             cmd_tx,
             worker: Arc::new(tokio::sync::Mutex::new(Some(worker))),
         })
+    }
+
+    pub fn node_key(&self) -> Arc<Keypair> {
+        self.node_key.clone()
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
