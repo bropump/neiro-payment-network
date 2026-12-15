@@ -417,6 +417,22 @@ fn kora_outcome(
     }
 }
 
+async fn recv_rpc_err(rx: &mut Option<oneshot::Receiver<String>>) -> String {
+    match rx.as_mut() {
+        Some(r) => match r.await {
+            Ok(msg) => {
+                *rx = None;
+                msg
+            }
+            Err(_) => {
+                *rx = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
 #[async_trait]
 impl TransactionConfirmer for WsTransactionConfirmer {
     async fn send_and_confirm(
@@ -469,7 +485,8 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                     // 3) WebSocket signatureSubscribe armed in parallel (zero serial WS wait!)
                     let rpc_parallel = rpc.clone();
                     let tx_parallel = transaction.clone();
-                    let (rpc_err_tx, mut rpc_err_rx) = oneshot::channel::<String>();
+                    let (rpc_err_tx, rpc_err_rx) = oneshot::channel::<String>();
+                    let mut rpc_err_rx = Some(rpc_err_rx);
                     let rpc_race_handle = tokio::spawn(async move {
                         let fast_cfg = RpcSendTransactionConfig {
                             skip_preflight: true,
@@ -532,7 +549,7 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                                                 return kora_outcome(sig, outcome);
                                             }
                                         }
-                                        Ok(err_msg) = &mut rpc_err_rx => {
+                                        err_msg = recv_rpc_err(&mut rpc_err_rx) => {
                                             return Err(KoraError::RpcError(err_msg));
                                         }
                                     }
@@ -552,7 +569,7 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                                             return kora_outcome(sig, outcome);
                                         }
                                     }
-                                    Ok(err_msg) = &mut rpc_err_rx => {
+                                    err_msg = recv_rpc_err(&mut rpc_err_rx) => {
                                         return Err(KoraError::RpcError(err_msg));
                                     }
                                 }
@@ -849,6 +866,27 @@ mod tests {
             assert_eq!(bh_calls.load(Ordering::SeqCst), 0);
         }
         assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn recv_rpc_err_survives_multiple_selects_after_clean_sender_drop() {
+        let (tx, rx) = oneshot::channel::<String>();
+        let mut opt_rx = Some(rx);
+        drop(tx);
+        // Polling across multiple select rounds must never panic with "called after complete".
+        for _ in 0..3 {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                msg = recv_rpc_err(&mut opt_rx) => panic!("unexpected error: {msg}"),
+            }
+        }
+        assert!(opt_rx.is_none());
+
+        let (tx2, rx2) = oneshot::channel::<String>();
+        let mut opt_rx2 = Some(rx2);
+        tx2.send("Transaction rejected".into()).unwrap();
+        assert_eq!(recv_rpc_err(&mut opt_rx2).await, "Transaction rejected");
+        assert!(opt_rx2.is_none());
     }
 }
 
