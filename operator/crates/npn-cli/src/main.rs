@@ -489,13 +489,19 @@ async fn bootstrap_paas_signer(root: &Path) -> Result<Option<npn_core::privy_sto
 }
 
 async fn run_paas_standby(missing: &[&str]) -> Result<()> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .filter(|&p| p > 0)
         .unwrap_or(8080);
-    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    let (listener, bound) = match tokio::net::TcpListener::bind(v6).await {
+        Ok(l) => (l, v6),
+        Err(_) => (tokio::net::TcpListener::bind(v4).await?, v4),
+    };
     let body = serde_json::json!({
         "ok": true,
         "status": "setup_required",
@@ -503,11 +509,10 @@ async fn run_paas_standby(missing: &[&str]) -> Result<()> {
         "hint": "Set NPN_RPC_URL + (NPN_GCP_KEY_VERSION & GOOGLE_APPLICATION_CREDENTIALS_JSON, or NPN_PRIVY_APP_ID/SECRET/WALLET_ID), or open container shell (railway ssh / Bunny Console) and run: npn",
     })
     .to_string();
-    eprintln!("NPN Operator standby mode on http://{addr} — setup required.");
+    eprintln!("NPN Operator standby mode on http://{bound} — setup required.");
     eprintln!("Missing: {}", missing.join(", "));
     eprintln!("Set encrypted platform variables (NPN_RPC_URL + Google Cloud KMS or Privy),");
     eprintln!("or connect via `railway ssh` / Bunny Console and run `npn`.");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     let server = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
@@ -516,9 +521,9 @@ async fn run_paas_standby(missing: &[&str]) -> Result<()> {
             };
             let payload = body.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
+                let mut buf = [0u8; 2048];
                 let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_millis(500),
                     socket.read(&mut buf),
                 )
                 .await;
@@ -528,6 +533,7 @@ async fn run_paas_standby(missing: &[&str]) -> Result<()> {
                     payload
                 );
                 let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
             });
         }
     });

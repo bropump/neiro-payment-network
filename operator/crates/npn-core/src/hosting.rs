@@ -16,7 +16,7 @@ use solana_sdk::signer::Signer;
 use std::{
     collections::HashMap,
     convert::Infallible,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{atomic::Ordering, Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
@@ -50,12 +50,13 @@ impl OperatorTransport {
             None
         };
         let listener = if direct && self.mode.as_ref() != Some(&HostingMode::PublicServer) {
-            let addr = listen_address(std::env::var("PORT").ok().as_deref())?;
-            Some(
-                TcpListener::bind(addr)
-                    .await
-                    .with_context(|| format!("Cannot listen for public HTTPS ingress on {addr}"))?,
-            )
+            let port_env = std::env::var("PORT").ok();
+            let effective_port = port_env.as_deref().or_else(|| {
+                (std::env::var_os("NPN_CONTAINER").as_deref() == Some(std::ffi::OsStr::new("1")))
+                    .then_some("8080")
+            });
+            let addr = listen_address(effective_port)?;
+            Some(bind_listener(addr).await?)
         } else {
             None
         };
@@ -79,6 +80,18 @@ impl OperatorTransport {
         self.mode = Some(mode);
         Ok(())
     }
+}
+
+async fn bind_listener(addr: SocketAddr) -> Result<TcpListener> {
+    if addr.ip().is_unspecified() {
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), addr.port());
+        if let Ok(listener) = TcpListener::bind(v6).await {
+            return Ok(listener);
+        }
+    }
+    TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("Cannot listen for public HTTPS ingress on {addr}"))
 }
 
 fn listen_address(port: Option<&str>) -> Result<SocketAddr> {

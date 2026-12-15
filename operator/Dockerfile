@@ -30,12 +30,26 @@ RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no
  && chown -R 10001:10001 /data \
  && chmod 0700 /data/config /data/state
 
-COPY --from=builder --chmod=0555 /src/target/release/npn /usr/local/bin/npn
+COPY --from=builder --chmod=0555 /src/target/release/npn /usr/local/libexec/npn
+
+RUN printf '%s\n' \
+  '#!/bin/sh' \
+  'set -e' \
+  'if [ "$(id -u)" = "0" ]; then' \
+  '  mkdir -p /data/config /data/state' \
+  '  chown -R 10001:10001 /data' \
+  '  chmod 0700 /data/config /data/state' \
+  '  exec setpriv --reuid=10001 --regid=10001 --init-groups /usr/local/libexec/npn "$@"' \
+  'fi' \
+  'exec /usr/local/libexec/npn "$@"' \
+  > /usr/local/bin/npn \
+ && chmod 0555 /usr/local/bin/npn
 
 ENV HOME=/home/npn \
     NPN_CONTAINER=1 \
     NPN_OPERATOR_CONFIG_DIR=/data/config \
-    NPN_OPERATOR_DATA_DIR=/data/state
+    NPN_OPERATOR_DATA_DIR=/data/state \
+    PORT=8080
 
 LABEL org.opencontainers.image.title="NPN Operator" \
       org.opencontainers.image.description="NEIRO Payment Network Kora operator (in-process caching; optional external KORA_REDIS_URL)" \
@@ -44,7 +58,7 @@ LABEL org.opencontainers.image.title="NPN Operator" \
 
 WORKDIR /home/npn
 VOLUME ["/data"]
-USER 10001:10001
+EXPOSE 8080
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/npn"]
 CMD ["start", "--daemon"]
