@@ -246,9 +246,21 @@ pub async fn run_with_auth(
                 Err(_) => break,
             };
             match event {
-                EngineEvent::Error(s) => app.show_toast(s, true),
+                EngineEvent::Error(s) => {
+                    if let Some(Modal::Join { phase, .. }) = &mut app.modal {
+                        if matches!(phase, app::JoinPhase::Submitting) {
+                            *phase = app::JoinPhase::Failed(s.clone());
+                        }
+                    }
+                    app.show_toast(s, true);
+                }
                 EngineEvent::Notice(s) => app.show_toast(s, false),
-                EngineEvent::NetworkJoined { signature } => app.show_toast(localized!("Listing confirmed {signature}", signature), false),
+                EngineEvent::NetworkJoined { signature } => {
+                    if let Some(Modal::Join { phase, .. }) = &mut app.modal {
+                        *phase = app::JoinPhase::Confirmed(signature.clone());
+                    }
+                    app.show_toast(localized!("Listing confirmed {signature}", signature), false);
+                }
                 EngineEvent::WalletReceiptsChanged => receipts_dirty = true,
                 EngineEvent::PolicySaved => return Ok(true),
                 EngineEvent::RpcChanged(config) => {
@@ -318,7 +330,10 @@ pub async fn run_with_auth(
         term.draw(|frame| ui::render(frame, &mut app))?;
         terminal_pointer.update(app.hit.focus().is_some())?;
         let poll_ms = if matches!(&app.modal, Some(Modal::Swap(d)) if d.is_busy())
-            || matches!(app.modal, Some(Modal::Palette(_)))
+            || matches!(
+                app.modal,
+                Some(Modal::Palette(_) | Modal::Join { phase: app::JoinPhase::Submitting, .. })
+            )
         {
             100
         } else {
@@ -523,7 +538,7 @@ async fn key(a: &mut AppState, b: &EngineHandle, auth: &dyn OwnerAuthorizer, che
             ensure!(a.snapshot.balances_known, tr("Refresh the mainnet account before joining"));
             ensure!(!a.snapshot.listed_on_chain, tr("This operator is already listed"));
             let quote = a.snapshot.listing_quote.context(tr("Refresh to get the current listing cost."))?;
-            a.modal=Some(Modal::Join(quote));
+            a.modal=Some(Modal::Join { quote, phase: app::JoinPhase::Review });
         }
         Char('d') if matches!(a.tab, app::Tab::Wallet | app::Tab::Overview) => a.modal = Some(Modal::Receive),
         Char('r')=>b.send(EngineCommand::RefreshBalances)?,
@@ -693,6 +708,7 @@ fn modal(a:&mut AppState,b:&EngineHandle,auth:&dyn OwnerAuthorizer,k:KeyCode)->R
         return Ok(());
     }
     if matches!(&a.modal,Some(Modal::Wallets(d)) if !d.can_close()) { return Ok(()); }
+    if matches!(&a.modal, Some(Modal::Join { phase: app::JoinPhase::Submitting, .. })) { return Ok(()); }
     if k==Esc {
         a.modal=None;return Ok(());
     }
@@ -755,15 +771,47 @@ fn modal(a:&mut AppState,b:&EngineHandle,auth:&dyn OwnerAuthorizer,k:KeyCode)->R
                 a.show_toast(tr("Removing your listing on mainnet…"), false);
             }
         }
-        Modal::Join(quote) => {
-            if k == Char('w') {
-                a.modal = Some(Modal::Swap(swap::SwapDialog::open(b)?));
-            } else if k == Enter && a.hit.has_action(Enter) && quote.shortfall(a.snapshot.sol_lamports) == 0 {
-                ensure!(a.snapshot.balances_known && a.snapshot.listing_quote == Some(*quote),
-                    tr("The listing or cost changed. Review it again."));
-                b.send(EngineCommand::PublishReviewedListing(*quote))?;
-                a.modal=None;
-                a.show_toast(tr("Publishing listing to mainnet…"), false);
+        Modal::Join { quote, phase } => {
+            use app::JoinPhase;
+            match phase {
+                JoinPhase::Review => {
+                    if k == Char('w') {
+                        a.modal = Some(Modal::Swap(swap::SwapDialog::open(b)?));
+                    } else if k == Enter && a.hit.has_action(Enter) && quote.shortfall(a.snapshot.sol_lamports) == 0 {
+                        if !(a.snapshot.balances_known && a.snapshot.listing_quote == Some(*quote)) {
+                            *phase = JoinPhase::Failed(tr("The listing or cost changed. Review it again.").to_owned());
+                        } else {
+                            b.send(EngineCommand::PublishReviewedListing(*quote))?;
+                            *phase = JoinPhase::Submitting;
+                        }
+                    }
+                }
+                JoinPhase::Submitting => {}
+                JoinPhase::Failed(_) => {
+                    if k == Enter {
+                        let latest = a.snapshot.listing_quote.unwrap_or(*quote);
+                        *quote = latest;
+                        if !a.snapshot.balances_known || latest.shortfall(a.snapshot.sol_lamports) > 0 {
+                            *phase = JoinPhase::Review;
+                        } else {
+                            b.send(EngineCommand::PublishReviewedListing(latest))?;
+                            *phase = JoinPhase::Submitting;
+                        }
+                    }
+                }
+                JoinPhase::Confirmed(sig) => match k {
+                    Char('o') => {
+                        let url = format!("https://orbmarkets.io/tx/{sig}");
+                        open_public_url(&url)?;
+                        a.show_toast("Opened transaction in Orb Explorer", false);
+                    }
+                    Char('c') => {
+                        let copied = copy_public_text(sig)?;
+                        a.show_toast(format!("Signature {copied}"), false);
+                    }
+                    Enter => a.modal = None,
+                    _ => {}
+                },
             }
         }
         Modal::Relay(picker) => {

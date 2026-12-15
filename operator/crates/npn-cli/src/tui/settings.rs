@@ -102,7 +102,7 @@ pub fn open(app: &mut AppState) {
         }
         SettingsField::Listing => {
             if let Some(quote) = app.snapshot.listing_quote {
-                app.modal = Some(Modal::Join(quote));
+                app.modal = Some(Modal::Join { quote, phase: super::app::JoinPhase::Review });
             } else if let Some(error) = app.snapshot.last_error.clone().filter(|_| !app.snapshot.listed_on_chain) {
                 app.show_toast(error, true);
             } else {
@@ -808,7 +808,7 @@ mod tests {
         q.wallet_reserve = 890880;
         app.snapshot.sol_lamports = q.required();
         app.snapshot.relay_url = format!("https://example.workers.dev/n/{}", app.snapshot.node_id);
-        app.modal = Some(Modal::Join(q));
+        app.modal = Some(Modal::Join { quote: q, phase: super::super::app::JoinPhase::Review });
         let out = screen(&mut app);
         for amount in [
             "0.000005 SOL",
@@ -820,6 +820,15 @@ mod tests {
             assert!(out.contains(amount));
         }
         assert!(app.hit.has_action(KeyCode::Enter));
+        app.modal = Some(Modal::Join { quote: q, phase: super::super::app::JoinPhase::Submitting });
+        assert!(screen(&mut app).contains("Publishing listing to Solana mainnet"));
+        app.modal = Some(Modal::Join { quote: q, phase: super::super::app::JoinPhase::Confirmed("5TestSig123".into()) });
+        let conf = screen(&mut app);
+        assert!(conf.contains("Listed on Solana mainnet") && conf.contains("5TestSig123") && conf.contains("[o] Orb link"));
+        app.modal = Some(Modal::Join { quote: q, phase: super::super::app::JoinPhase::Failed("Timed out reaching relay".into()) });
+        let fail = screen(&mut app);
+        assert!(fail.contains("Listing did not publish") && fail.contains("Timed out reaching relay") && fail.contains("[Enter] Retry"));
+        app.modal = Some(Modal::Join { quote: q, phase: super::super::app::JoinPhase::Review });
         app.snapshot.sol_lamports = 0;
         assert!(screen(&mut app).contains("Add 0.00789588 SOL"));
         assert!(!app.hit.has_action(KeyCode::Enter));

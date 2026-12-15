@@ -381,13 +381,33 @@ async fn check_device_relay(config: &OperatorConfig, state: &OnChainState) -> Re
         return Ok(());
     }
     let node = config.node_id.context("Missing installation identity")?.to_string();
+    let origin = config.normalized_relay_origin()?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .tcp_nodelay(true)
         .build()?;
-    let (status, metadata) = crate::custom_relay::node_metadata(
-        &client, &config.normalized_relay_origin()?, &node,
-    ).await?;
+    let mut last_err = None;
+    let mut fetched = None;
+    for attempt in 0..3 {
+        match crate::custom_relay::node_metadata(&client, &origin, &node).await {
+            Ok(pair) => {
+                fetched = Some(pair);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
+    }
+    let (status, metadata) = match fetched {
+        Some(pair) => pair,
+        None => return Err(last_err.unwrap_or_else(|| anyhow!("Could not reach the public operator URL"))),
+    };
     ensure!(
         status == 200 && metadata["protocol"] == "npn-relay/2" && metadata["node"] == node,
         "Verify this installation’s relay in Settings before listing."

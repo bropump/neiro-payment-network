@@ -93,7 +93,11 @@ fn admission_error(status: u16, message: Option<&str>) -> Option<anyhow::Error> 
 
 pub async fn node_metadata(http: &Client, origin: &str, node: &str) -> Result<(u16, Value)> {
     let mut res = http.get(format!("{origin}/n/{node}")).send().await
-        .map_err(|_| anyhow!("Could not reach the public operator URL"))?;
+        .map_err(|e| if e.is_timeout() {
+            anyhow!("Timed out reaching the public operator URL. Check your network and retry.")
+        } else {
+            anyhow!("Could not reach the public operator URL")
+        })?;
     let status = res.status().as_u16();
     let mut body = Vec::new();
     while let Some(chunk) = res.chunk().await.context("Could not read the node response")? {

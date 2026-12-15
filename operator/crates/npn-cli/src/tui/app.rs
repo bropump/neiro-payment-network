@@ -109,6 +109,14 @@ impl ImportMode {
 
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinPhase {
+    Review,
+    Submitting,
+    Confirmed(String),
+    Failed(String),
+}
+
 pub enum Modal {
     Language(super::language_picker::Picker),
     Wallets(super::wallets::Picker),
@@ -120,7 +128,7 @@ pub enum Modal {
     Receive,
     Recovery { has_words:bool, backed_up:bool, address:String },
     Withdraw(super::withdrawal::WithdrawalDialog),
-    Join(npn_core::ListingQuote),
+    Join { quote: npn_core::ListingQuote, phase: JoinPhase },
     Leave { quote: npn_core::register::LeaveQuote, review_visible: std::cell::Cell<bool> },
     Relay(super::relay_picker::RelayPicker),
     Help,

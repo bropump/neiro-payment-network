@@ -654,40 +654,90 @@ fn render_modal(
                 (KeyCode::Enter, tr("[Enter] Leave network"), true)]);
             review_visible.set(visible);
         }
-        Modal::Join(quote) => {
+        Modal::Join { quote, phase } => {
+            use super::app::JoinPhase;
             let mut panel = super::settings::SettingsDialog::new(area);
-            panel.text(&snapshot.relay_url, theme::strong());
-            panel.gap();
-            panel.value(tr("Network fee"), &format!("{} SOL", format_sol(quote.fee)));
-            let listing_rent = quote.rent.saturating_sub(quote.fee_account_rent);
-            panel.value(tr("Listing rent"), &format!("{} SOL", format_sol(listing_rent)));
-            if quote.fee_account_rent > 0 {
-                panel.value(tr("NEIRO account rent"), &format!("{} SOL", format_sol(quote.fee_account_rent)));
-            }
-            panel.value(tr("Kept in your wallet"), &format!("{} SOL", format_sol(quote.wallet_reserve)));
-            let missing = quote.shortfall(snapshot.sol_lamports);
-            let mut footer = vec![(KeyCode::Esc, tr("[Esc] Cancel"), false)];
-            if missing > 0 {
-                if snapshot.balances_known && snapshot.neiro_raw > 0 {
+            let title = if snapshot.listing_exists { tr("Update mainnet listing") } else { tr("Join mainnet") };
+            match phase {
+                JoinPhase::Review => {
+                    panel.text(&snapshot.relay_url, theme::strong());
+                    panel.gap();
+                    panel.value(tr("Network fee"), &format!("{} SOL", format_sol(quote.fee)));
+                    let listing_rent = quote.rent.saturating_sub(quote.fee_account_rent);
+                    panel.value(tr("Listing rent"), &format!("{} SOL", format_sol(listing_rent)));
+                    if quote.fee_account_rent > 0 {
+                        panel.value(tr("NEIRO account rent"), &format!("{} SOL", format_sol(quote.fee_account_rent)));
+                    }
+                    panel.value(tr("Kept in your wallet"), &format!("{} SOL", format_sol(quote.wallet_reserve)));
+                    let missing = quote.shortfall(snapshot.sol_lamports);
+                    let mut footer = vec![(KeyCode::Esc, tr("[Esc] Cancel"), false)];
+                    if missing > 0 {
+                        if snapshot.balances_known && snapshot.neiro_raw > 0 {
+                            panel.text(
+                                &format!(
+                                    "Add {} SOL (refundable deposit) — swap NEIRO via NPN or deposit SOL.",
+                                    format_sol(missing)
+                                ),
+                                theme::amber_bold(),
+                            );
+                            footer.push((KeyCode::Char('w'), "[w] Swap NEIRO", true));
+                        } else {
+                            panel.text(
+                                &localized!("Add {} SOL to continue.", format_sol(missing)),
+                                theme::amber_bold(),
+                            );
+                        }
+                    } else {
+                        footer.push((KeyCode::Enter, tr("[Enter] Publish listing"), true));
+                    }
+                    panel.finish(frame, hit, title, &footer);
+                }
+                JoinPhase::Submitting => {
+                    panel.text(&snapshot.relay_url, theme::strong());
+                    panel.gap();
                     panel.text(
-                        &format!(
-                            "Add {} SOL (refundable deposit) — swap NEIRO via NPN or deposit SOL.",
-                            format_sol(missing)
-                        ),
-                        theme::amber_bold(),
+                        &format!("{} Publishing listing to Solana mainnet…", theme::spinner(frame_tick)),
+                        theme::sky_bold(),
                     );
-                    footer.push((KeyCode::Char('w'), "[w] Swap NEIRO", true));
-                } else {
                     panel.text(
-                        &localized!("Add {} SOL to continue.", format_sol(missing)),
-                        theme::amber_bold(),
+                        "Verifying relay, signing, and waiting for on-chain confirmation.",
+                        theme::muted_style(),
+                    );
+                    panel.finish(frame, hit, title, &[]);
+                }
+                JoinPhase::Confirmed(signature) => {
+                    panel.text("✓ Listed on Solana mainnet", theme::accent_bold());
+                    panel.gap();
+                    panel.text(&snapshot.relay_url, theme::strong());
+                    panel.value("Signature", signature);
+                    panel.finish(
+                        frame,
+                        hit,
+                        title,
+                        &[
+                            (KeyCode::Char('o'), "[o] Orb link", false),
+                            (KeyCode::Char('c'), "[c] Copy sig", false),
+                            (KeyCode::Enter, "[Enter] Done", true),
+                        ],
                     );
                 }
-            } else {
-                footer.push((KeyCode::Enter, tr("[Enter] Publish listing"), true));
+                JoinPhase::Failed(error) => {
+                    panel.text("Listing did not publish", theme::rose_bold());
+                    panel.gap();
+                    panel.text(error, theme::rose_bold());
+                    panel.gap();
+                    panel.text(&snapshot.relay_url, theme::muted_style());
+                    panel.finish(
+                        frame,
+                        hit,
+                        title,
+                        &[
+                            (KeyCode::Esc, tr("[Esc] Cancel"), false),
+                            (KeyCode::Enter, "[Enter] Retry", true),
+                        ],
+                    );
+                }
             }
-            let title = if snapshot.listing_exists { tr("Update mainnet listing") } else { tr("Join mainnet") };
-            panel.finish(frame, hit, title, &footer);
         }
         Modal::Help => {
             let width = area.width.min(66);
