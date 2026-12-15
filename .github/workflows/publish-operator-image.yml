@@ -16,7 +16,7 @@ permissions: {}
 
 concurrency:
   group: publish-operator-image-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   REGISTRY: ghcr.io

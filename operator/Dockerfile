@@ -11,11 +11,24 @@ RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
+COPY crates/npn-core/Cargo.toml crates/npn-core/Cargo.toml
+COPY crates/npn-cli/Cargo.toml crates/npn-cli/Cargo.toml
 COPY vendor ./vendor
 COPY packaging ./packaging
 
-RUN cargo build --release --locked -p npn-cli \
+# Pre-compile all ~500 external crates + vendored kora-lib into a cached layer.
+# Only invalidated when Cargo.toml, Cargo.lock, or vendor/ changes.
+RUN mkdir -p crates/npn-core/src crates/npn-cli/src \
+ && echo "pub fn _npn_dep_cache_stub() {}" > crates/npn-core/src/lib.rs \
+ && echo "fn main() {}" > crates/npn-cli/src/main.rs \
+ && CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p npn-cli \
+ && rm -rf crates/npn-core/src crates/npn-cli/src
+
+# Now copy only our app source and compile just npn-core + npn-cli (~30-60s).
+COPY crates ./crates
+RUN rm -rf target/release/npn target/release/deps/libnpn_core* target/release/deps/npn* \
+ && touch crates/npn-core/src/lib.rs crates/npn-cli/src/main.rs \
+ && CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked -p npn-cli \
  && strip /src/target/release/npn
 
 FROM debian:bookworm-slim
