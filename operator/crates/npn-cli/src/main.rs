@@ -150,6 +150,7 @@ fn load(file: Option<&Path>) -> Result<Option<OperatorWallet>> {
                     .filter(|s| !s.is_empty())
                 {
                     Some(env_pass) => env_pass,
+                    None if !io::stdin().is_terminal() => return Ok(None),
                     None => secret(tr("Wallet passphrase: "))?,
                 },
             };
@@ -676,7 +677,20 @@ async fn main() -> Result<()> {
         && std::env::var_os("NPN_TERMINAL_WORKER").is_none() {
         return supervise_terminal();
     }
-    let file=cli.wallet_file.as_deref();
+    let default_container_wallet = if cli.wallet_file.is_none() && is_container() {
+        Some(
+            std::env::var_os("NPN_WALLET_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    data_dir()
+                        .unwrap_or_else(|_| PathBuf::from("/data/state"))
+                        .join("operator.npn-wallet")
+                }),
+        )
+    } else {
+        None
+    };
+    let file = cli.wallet_file.as_deref().or(default_container_wallet.as_deref());
     let daemon=matches!(cli.command,Some(Command::Start{daemon:true}));
     match cli.command {
         Some(Command::Kora { action }) => {
