@@ -48,9 +48,9 @@ pub(super) fn enter_screen(out: &mut impl Write, hide_cursor: bool) -> io::Resul
         // Local desktop: full mouse clicks + hover highlights.
         execute!(out, EnableMouseCapture)?;
     } else {
-        // Over SSH / containers (Railway, Bunny): enable clicks + wheel (1000 + 1006)
-        // WITHOUT 1003 all-motion hover so disconnects never flood 35;x;yM codes.
-        out.write_all(b"\x1b[?1000h\x1b[?1006h")?;
+        // Over SSH / containers (Railway, Bunny): explicitly clear any stuck hover tracking
+        // (1003/1002) and enable clicks + wheel (1000 + 1006) so disconnects never flood 35;x;yM.
+        out.write_all(b"\x1b[?1003l\x1b[?1002l\x1b[?1000h\x1b[?1006h")?;
         out.flush()?;
     }
     if hide_cursor {

@@ -15,7 +15,7 @@ use std::{
 };
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
-const TEMPLATE: &str = include_str!("bunny.toml");
+const TEMPLATE: &str = include_str!("default_kora.toml");
 const LISTING_ACCOUNT: &str = "${NPN_LISTING_ACCOUNT}";
 
 pub use kora_lib::config::ProgramsConfig;
@@ -94,6 +94,19 @@ fn migrate_legacy_cache(doc: &mut DocumentMut) {
     }
 }
 
+fn migrate_legacy_staleness(doc: &mut DocumentMut) {
+    let Some(validation) = doc.get_mut("validation").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    if validation
+        .get("max_price_staleness_slots")
+        .and_then(Item::as_integer)
+        == Some(150)
+    {
+        validation.insert("max_price_staleness_slots", value(0));
+    }
+}
+
 pub fn ensure_file(path: &Path, legacy: &OperatorConfig) -> Result<()> {
     let managed_redis = std::env::var_os("NPN_MANAGED_REDIS").as_deref() == Some(std::ffi::OsStr::new("1"));
     let external_redis = std::env::var_os("KORA_REDIS_URL").is_some_and(|v| !v.is_empty());
@@ -105,9 +118,11 @@ pub fn ensure_file(path: &Path, legacy: &OperatorConfig) -> Result<()> {
             if managed {
                 let mut doc = updated.parse::<DocumentMut>().map_err(|_| anyhow!("Invalid kora.toml"))?;
                 managed_cache(&mut doc, managed_redis)?;
+                migrate_legacy_staleness(&mut doc);
                 updated = doc.to_string();
             } else if let Ok(mut doc) = updated.parse::<DocumentMut>() {
                 migrate_legacy_cache(&mut doc);
+                migrate_legacy_staleness(&mut doc);
                 updated = doc.to_string();
             }
             if updated != existing {
@@ -125,7 +140,7 @@ pub fn ensure_file(path: &Path, legacy: &OperatorConfig) -> Result<()> {
     }
     let dir = path.parent().context("Missing Kora policy directory")?;
     ensure_secure_dir(dir)?;
-    let mut doc = bunny_policy()?;
+    let mut doc = default_policy()?;
     if managed { managed_cache(&mut doc, managed_redis)?; }
     let defaults = OperatorConfig::default();
     let mut migrated = legacy.clone();
@@ -144,7 +159,7 @@ pub fn ensure_file(path: &Path, legacy: &OperatorConfig) -> Result<()> {
     }
 }
 
-fn bunny_policy() -> Result<DocumentMut> {
+fn default_policy() -> Result<DocumentMut> {
     let mut doc: DocumentMut = TEMPLATE.parse()?;
     // Bunny's template asks each operator to add its own listing to this array.
     doc["validation"]["disallowed_accounts"]
@@ -429,7 +444,7 @@ mod tests {
             .allowed_programs
             .contains(&Pubkey::new_unique().to_string()));
         assert_eq!(k.validation.max_allowed_lamports, 50_000_000);
-        assert_eq!(k.validation.max_price_staleness_slots, 150);
+        assert_eq!(k.validation.max_price_staleness_slots, 0);
         assert!(!k.metrics.enabled);
         assert!(!k.metrics.fee_payer_balance.enabled);
         assert!(matches!(k.validation.price.model, PriceModel::Free));
@@ -464,13 +479,20 @@ mod tests {
         let k = read(&file, record).unwrap();
         assert!(!k.metrics.enabled);
         assert!(!k.metrics.fee_payer_balance.enabled);
-        assert_eq!(k.validation.max_price_staleness_slots, 150);
+        assert_eq!(k.validation.max_price_staleness_slots, 0);
         assert_eq!(k.validation.max_allowed_lamports, 50_000_000);
         assert!(k.kora.cache.enabled);
         assert_eq!(k.kora.cache.url.as_deref(), Some("memory://"));
         assert_eq!(k.kora.cache.default_ttl, 60);
         assert_eq!(k.kora.cache.account_ttl, 60);
         assert_eq!(k.kora.cache.price_ttl, 0);
+
+        // Legacy 150-slot default migrates to 0 so quiet tokens like NEIRO are never rejected.
+        let mut legacy_stale: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
+        legacy_stale["validation"]["max_price_staleness_slots"] = value(150);
+        fs::write(&file, legacy_stale.to_string()).unwrap();
+        ensure_file(&file, &OperatorConfig::default()).unwrap();
+        assert_eq!(read(&file, record).unwrap().validation.max_price_staleness_slots, 0);
 
         // Explicit operator opt-in is preserved on subsequent runs.
         let mut doc: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
@@ -508,7 +530,7 @@ mod tests {
             )
             .is_err());
         }
-        let mut supported = bunny_policy().unwrap();
+        let mut supported = default_policy().unwrap();
         let tokens = supported["validation"]["allowed_tokens"]
             .as_array_mut()
             .unwrap();
@@ -523,14 +545,14 @@ mod tests {
             .unwrap()
             .push(other.to_string());
         assert!(parse(&supported.to_string(), rec).is_err());
-        let mut doc = bunny_policy().unwrap();
+        let mut doc = default_policy().unwrap();
         let fixed: DocumentMut =
             format!("[price]\ntype='fixed'\namount=32\ntoken='{other}'\nstrict=true")
                 .parse()
                 .unwrap();
         write_price(&mut doc, fixed["price"].as_table_like().unwrap()).unwrap();
         assert!(parse(&doc.to_string(), rec).is_err());
-        let mut custom = bunny_policy().unwrap();
+        let mut custom = default_policy().unwrap();
         custom["validation"]["allowed_tokens"]
             .as_array_mut()
             .unwrap()

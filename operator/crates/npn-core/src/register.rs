@@ -1432,7 +1432,7 @@ mod tests {
         use kora_lib::{transaction::VersionedTransactionResolved, validator::transaction_validator::TransactionValidator};
         let key = Keypair::new();
         let payer = key.pubkey();
-        let kora: kora_lib::config::Config = toml::from_str(include_str!("bunny.toml")).unwrap();
+        let kora: kora_lib::config::Config = toml::from_str(include_str!("default_kora.toml")).unwrap();
         let validator = TransactionValidator::new(&kora, payer).unwrap();
         let record: Pubkey = SPL_RECORD_PROGRAM.parse().unwrap();
         let rpc = RpcClient::new_mock("succeeds".into());
