@@ -262,24 +262,65 @@ fn draft_rescue(
 }
 
 fn is_public_https_url(url: &str) -> bool {
+    if url.len() > 256 || url.trim() != url {
+        return false;
+    }
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };
-    if parsed.scheme() != "https" {
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return false;
     }
     let Some(host) = parsed.host_str() else {
         return false;
     };
     let h = host.to_ascii_lowercase();
+    // Reject raw IP literals (v4/v6) and reserved/local domains to prevent SSRF.
+    if h.parse::<std::net::IpAddr>().is_ok()
+        || h.starts_with('[')
+        || !h.contains('.')
+        || h.ends_with('.')
+        || !h.bytes().any(|b| b.is_ascii_alphabetic())
+        || !h
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
     !(h == "localhost"
+        || h.ends_with(".localhost")
         || h.ends_with(".local")
-        || h.starts_with("127.")
-        || h.starts_with("10.")
-        || h.starts_with("192.168.")
-        || h.starts_with("169.254.")
-        || h == "::1"
-        || h == "[::1]")
+        || h.ends_with(".internal")
+        || h.ends_with(".test")
+        || h.ends_with(".invalid")
+        || h.ends_with(".example")
+        || h.ends_with(".onion"))
+}
+
+const MAX_PEER_RESPONSE_BYTES: usize = 65_536;
+
+async fn read_bounded_json(resp: reqwest::Response, max_bytes: usize) -> Result<Value> {
+    let status = resp.status();
+    ensure!(
+        !status.is_redirection(),
+        "Peer operator attempted an HTTP redirect ({status})"
+    );
+    let bytes = resp
+        .bytes()
+        .await
+        .with_context(|| format!("Failed reading peer operator response ({status})"))?;
+    ensure!(
+        bytes.len() <= max_bytes,
+        "Peer operator response exceeded {max_bytes}-byte safety limit"
+    );
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("Invalid JSON response from peer operator ({status})"))
 }
 
 async fn kora_rpc_call(
@@ -288,6 +329,7 @@ async fn kora_rpc_call(
     method: &str,
     params: Value,
 ) -> Result<Value> {
+    ensure!(is_public_https_url(url), "Refusing non-public peer operator URL");
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -300,11 +342,7 @@ async fn kora_rpc_call(
         .send()
         .await
         .with_context(|| format!("Peer operator {url} did not respond"))?;
-    let status = resp.status();
-    let payload: Value = resp
-        .json()
-        .await
-        .with_context(|| format!("Invalid JSON response from peer operator ({status})"))?;
+    let payload = read_bounded_json(resp, MAX_PEER_RESPONSE_BYTES).await?;
     if let Some(err) = payload.get("error") {
         let msg = err
             .get("message")
@@ -328,7 +366,7 @@ async fn discover_rescue_sponsor_urls(http: &reqwest::Client, owner: Pubkey) -> 
         .send()
         .await
     {
-        if let Ok(json) = resp.json::<Value>().await {
+        if let Ok(json) = read_bounded_json(resp, 262_144).await {
             if let Some(ops) = json.get("operators").and_then(|v| v.as_array()) {
                 let mut candidates: Vec<(u64, u64, String)> = ops
                     .iter()
@@ -579,6 +617,7 @@ impl SwapService {
         seed: &str,
     ) -> Result<SwapQuote> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
             .build()
             .context("Cannot initialize HTTP client for gasless rescue swap")?;
@@ -782,6 +821,7 @@ impl SwapService {
                 .await?;
             let wire = TransactionUtil::encode_versioned_transaction(&partial_tx)?;
             let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(20))
                 .build()
                 .context("Cannot initialize HTTP client for gasless rescue submit")?;
@@ -803,13 +843,18 @@ impl SwapService {
                 .context("Peer operator did not return a transaction signature")?;
             let signature =
                 Signature::from_str(sig_str).context("Invalid signature from peer operator")?;
+            ensure!(
+                signature.verify(sponsor.payer.as_ref(), &expected_msg_bytes),
+                "Peer operator signature does not match our reviewed rescue swap transaction."
+            );
             if let Some(signed_b64) = result.get("signed_transaction").and_then(|v| v.as_str()) {
-                if let Ok(signed_tx) = TransactionUtil::decode_b64_transaction(signed_b64) {
-                    ensure!(
-                        signed_tx.message.serialize() == expected_msg_bytes,
-                        "Peer operator returned an altered transaction."
-                    );
-                }
+                let signed_tx = TransactionUtil::decode_b64_transaction(signed_b64)
+                    .context("Peer operator returned an unreadable signed transaction")?;
+                ensure!(
+                    signed_tx.message.serialize() == expected_msg_bytes
+                        && signed_tx.signatures.first() == Some(&signature),
+                    "Peer operator returned an altered transaction."
+                );
             }
             let receipt = SwapReceipt {
                 signature,
@@ -1424,5 +1469,22 @@ mod tests {
             true,
         )
         .is_err());
+        // Strict SSRF URL filter for peer rescue sponsors
+        assert!(is_public_https_url("https://mc-9shxc35c6x.b-cdn.net/"));
+        assert!(is_public_https_url("https://relay.neiropay.com/n/abc"));
+        for bad in [
+            "http://mc-9shxc35c6x.b-cdn.net/",
+            "https://127.0.0.1/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://172.16.0.1/",
+            "https://[::1]/",
+            "https://localhost/",
+            "https://evil.internal/",
+            "https://user:pass@mc-9shxc35c6x.b-cdn.net/",
+            "https://mc-9shxc35c6x.b-cdn.net:8443/",
+            "https://mc-9shxc35c6x.b-cdn.net/?x=1",
+        ] {
+            assert!(!is_public_https_url(bad), "expected {bad} to be rejected");
+        }
     }
 }

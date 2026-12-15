@@ -589,7 +589,17 @@ fn show_import(a:&mut AppState, adding:bool) {
     });
 }
 pub(super) fn open_public_url(url: &str) -> Result<()> {
-    ensure!(url.starts_with("https://"), "Only HTTPS links can be opened.");
+    const PREFIX: &str = "https://orbmarkets.io/tx/";
+    let sig = url
+        .strip_prefix(PREFIX)
+        .context("Only Orb transaction links can be opened.")?;
+    ensure!(
+        (64..=88).contains(&sig.len())
+            && sig
+                .bytes()
+                .all(|b| matches!(b, b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z')),
+        "Invalid transaction signature in URL."
+    );
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("/usr/bin/open")
