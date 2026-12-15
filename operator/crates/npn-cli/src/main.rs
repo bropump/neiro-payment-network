@@ -144,11 +144,19 @@ fn load(file: Option<&Path>) -> Result<Option<OperatorWallet>> {
         Some(p) if p.try_exists()? => {
             let pass = match std::env::var_os("NPN_WALLET_PASSPHRASE_FILE") {
                 Some(path) => protected_input(Path::new(&path))?,
-                None => secret(tr("Wallet passphrase: "))?,
+                None => match std::env::var("NPN_WALLET_PASSPHRASE")
+                    .ok()
+                    .map(|s| Zeroizing::new(s.trim().to_owned()))
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(env_pass) => env_pass,
+                    None => secret(tr("Wallet passphrase: "))?,
+                },
             };
             Ok(Some(OperatorWallet::restore_encrypted_backup_file(p, &pass)?))
         },
         Some(_) => Ok(None),
+        None if is_container() => Ok(None),
         None => OperatorWallet::load_active(),
     }
 }
@@ -347,14 +355,36 @@ fn protected_input(path: &Path) -> Result<Zeroizing<String>> {
     Ok(value)
 }
 
+fn is_container() -> bool {
+    std::env::var_os("NPN_CONTAINER").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn container_node_passphrase(dir: &Path) -> Result<Zeroizing<String>> {
+    let path = dir.join("node-passphrase.local");
+    if path.try_exists()? {
+        return protected_input(&path);
+    }
+    let generated = Zeroizing::new(solana_sdk::signature::Keypair::new().to_base58_string());
+    npn_core::config::write_secure_file(&path, generated.as_bytes())?;
+    Ok(generated)
+}
+
 fn installation_key(portable: bool) -> Result<std::sync::Arc<solana_sdk::signature::Keypair>> {
     let dir = data_dir()?;
     let encrypted = dir.join(npn_core::node::ENCRYPTED_NODE).try_exists()?;
     let credential = std::env::var_os("NPN_NODE_PASSPHRASE_FILE");
+    let env_pass = std::env::var("NPN_NODE_PASSPHRASE")
+        .ok()
+        .map(|s| Zeroizing::new(s.trim().to_owned()))
+        .filter(|s| !s.is_empty());
     let passphrase = if let Some(path) = credential {
         Some(protected_input(Path::new(&path))?)
+    } else if let Some(pass) = env_pass {
+        Some(pass)
+    } else if is_container() && !io::stdin().is_terminal() && (encrypted || npn_core::node::public_id(&dir)?.is_none()) {
+        Some(container_node_passphrase(&dir)?)
     } else if encrypted || (portable && npn_core::node::public_id(&dir)?.is_none()) {
-        ensure!(io::stdin().is_terminal(), "Supply the separate installation key passphrase using NPN_NODE_PASSPHRASE_FILE");
+        ensure!(io::stdin().is_terminal(), "Supply the separate installation key passphrase using NPN_NODE_PASSPHRASE_FILE or NPN_NODE_PASSPHRASE");
         let pass = secret(if encrypted { tr("Installation key passphrase: ") } else { tr("Create a separate installation key passphrase: ") })?;
         if !encrypted { ensure!(*pass == *secret(tr("Confirm installation key passphrase: "))?, tr("Passphrases differ")); }
         Some(pass)
@@ -364,14 +394,145 @@ fn installation_key(portable: bool) -> Result<std::sync::Arc<solana_sdk::signatu
 
 fn portable_profile(file: Option<&Path>) -> bool {
     file.is_some()
-        || std::env::var_os("NPN_CONTAINER").as_deref() == Some(std::ffi::OsStr::new("1"))
+        || is_container()
         || std::env::var_os("NPN_MANAGED_REDIS").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 fn mounted_rpc(cfg: &mut OperatorConfig) -> Result<bool> {
-    let Some(path) = std::env::var_os("NPN_RPC_URL_FILE") else { return Ok(false); };
-    cfg.use_mounted_rpc(&protected_input(Path::new(&path))?)?;
-    Ok(true)
+    if let Some(path) = std::env::var_os("NPN_RPC_URL_FILE") {
+        cfg.use_mounted_rpc(&protected_input(Path::new(&path))?)?;
+        return Ok(true);
+    }
+    if let Ok(url) = std::env::var("NPN_RPC_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            cfg.use_mounted_rpc(trimmed)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn apply_paas_hosting(cfg: &mut OperatorConfig) -> Result<()> {
+    let explicit = std::env::var("NPN_PUBLIC_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let railway = std::env::var("RAILWAY_PUBLIC_DOMAIN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|d| {
+            if d.starts_with("https://") || d.starts_with("http://") {
+                d
+            } else {
+                format!("https://{d}")
+            }
+        });
+    let chosen = explicit.clone().or(railway);
+    if let Some(url) = chosen {
+        let normalized = url.trim_end_matches('/').to_owned();
+        if explicit.is_some() || cfg.hosting_mode() == npn_core::HostingMode::Npn {
+            cfg.set_hosting(npn_core::HostingMode::PublicServer, normalized);
+        }
+    }
+    Ok(())
+}
+
+fn bootstrap_gcp_credentials() -> Result<()> {
+    let existing = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if existing.is_some() {
+        return Ok(());
+    }
+    if let Ok(json_raw) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS_JSON") {
+        let trimmed = json_raw.trim();
+        if !trimmed.is_empty() {
+            let adc_path = std::env::temp_dir().join("npn-gcp-adc.json");
+            npn_core::config::write_secure_file(&adc_path, trimmed.as_bytes())?;
+            std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", &adc_path);
+        }
+    }
+    Ok(())
+}
+
+async fn bootstrap_paas_signer(root: &Path) -> Result<Option<npn_core::privy_store::Selection>> {
+    bootstrap_gcp_credentials()?;
+    if let Ok(raw_key) = std::env::var("NPN_GCP_KEY_VERSION") {
+        let trimmed = raw_key.trim();
+        if !trimmed.is_empty() {
+            let name = npn_core::gcp::resource_name(trimmed)?;
+            let addr = npn_core::gcp::verify_expected(&name, None).await?;
+            if npn_core::privy_store::saved_gcp(root)?.is_none() {
+                npn_core::privy_store::activate_gcp(root, addr, &name)?;
+            } else {
+                npn_core::privy_store::select_gcp(root, addr)?;
+            }
+            return npn_core::privy_store::selected(root);
+        }
+    }
+    if std::env::var_os(npn_core::privy_store::FILE_ENV).is_some()
+        || npn_core::privy_store::env_credentials()?.is_some()
+    {
+        let creds = npn_core::privy_store::service_file()?;
+        let addr = creds.verify().await?;
+        let already = npn_core::privy_store::selected(root)?
+            .is_some_and(|s| s.address == addr && s.source == npn_core::privy_store::Source::ServiceFile);
+        if !already {
+            npn_core::privy_store::activate(root, addr, npn_core::privy_store::Source::ServiceFile, &creds)?;
+        }
+        return npn_core::privy_store::selected(root);
+    }
+    Ok(None)
+}
+
+async fn run_paas_standby(missing: &[&str]) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(8080);
+    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    let body = serde_json::json!({
+        "ok": true,
+        "status": "setup_required",
+        "missing": missing,
+        "hint": "Set NPN_RPC_URL + (NPN_GCP_KEY_VERSION & GOOGLE_APPLICATION_CREDENTIALS_JSON, or NPN_PRIVY_APP_ID/SECRET/WALLET_ID), or open container shell (railway ssh / Bunny Console) and run: npn",
+    })
+    .to_string();
+    eprintln!("NPN Operator standby mode on http://{addr} — setup required.");
+    eprintln!("Missing: {}", missing.join(", "));
+    eprintln!("Set encrypted platform variables (NPN_RPC_URL + Google Cloud KMS or Privy),");
+    eprintln!("or connect via `railway ssh` / Bunny Console and run `npn`.");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            };
+            let payload = body.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    socket.read(&mut buf),
+                )
+                .await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let _ = shutdown_signal().await;
+    server.abort();
+    Ok(())
 }
 
 async fn configure_rpc(cfg: &mut OperatorConfig, portable: bool) -> Result<Option<std::sync::Arc<solana_sdk::signature::Keypair>>> {
@@ -402,6 +563,9 @@ async fn configure_rpc(cfg: &mut OperatorConfig, portable: bool) -> Result<Optio
 }
 
 fn status_path() -> Result<PathBuf> { Ok(data_dir()?.join("operator-status.json")) }
+fn snapshot_path() -> Result<PathBuf> { Ok(data_dir()?.join("operator-snapshot.json")) }
+fn control_socket_path() -> Result<PathBuf> { Ok(data_dir()?.join("npn-control.sock")) }
+
 async fn publish_status(b:&EngineHandle) -> Result<()> {
     let s=b.snapshot();
     let tpu=b.confirmer.tpu_stats().await;
@@ -415,7 +579,61 @@ async fn publish_status(b:&EngineHandle) -> Result<()> {
         "directTpu":s.direct_tpu,
         "tpuStats":tpu
     });
-    npn_core::config::write_secure_file(&status_path()?, &serde_json::to_vec_pretty(&value)?)
+    npn_core::config::write_secure_file(&status_path()?, &serde_json::to_vec_pretty(&value)?)?;
+    if let Ok(snap_bytes) = serde_json::to_vec(&s) {
+        let _ = npn_core::config::write_secure_file(&snapshot_path()?, &snap_bytes);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn spawn_control_socket(backend: EngineHandle, path: PathBuf) -> Option<tokio::task::JoinHandle<()>> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _ = fs::remove_file(&path);
+    let listener = tokio::net::UnixListener::bind(&path).ok()?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    Some(tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            };
+            let b = backend.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut line = String::new();
+                let mut br = BufReader::new(reader);
+                if br.read_line(&mut line).await.is_ok() {
+                    let resp = match line.trim() {
+                        "refresh" => match b.send(npn_core::EngineCommand::RefreshBalances) {
+                            Ok(()) => "ok:refreshing\n".to_owned(),
+                            Err(e) => format!("err:{e}\n"),
+                        },
+                        "join" => {
+                            let snap = b.snapshot();
+                            if snap.listed_on_chain {
+                                "err:Already listed on mainnet\n".to_owned()
+                            } else if let Some(q) = snap.listing_quote {
+                                if q.shortfall(snap.sol_lamports) > 0 {
+                                    "err:Insufficient SOL to publish listing\n".to_owned()
+                                } else {
+                                    match b.send(npn_core::EngineCommand::PublishReviewedListing(q)) {
+                                        Ok(()) => "ok:publishing\n".to_owned(),
+                                        Err(e) => format!("err:{e}\n"),
+                                    }
+                                }
+                            } else {
+                                "err:Listing quote not ready yet; press [r] to refresh\n".to_owned()
+                            }
+                        }
+                        _ => "err:unknown command\n".to_owned(),
+                    };
+                    let _ = writer.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    }))
 }
 async fn shutdown_signal() -> Result<()> {
     #[cfg(unix)] {
@@ -682,37 +900,65 @@ async fn main() -> Result<()> {
         _=>{}
     }
     ensure!(daemon || (io::stdin().is_terminal() && io::stdout().is_terminal()),"Use 'npn start --daemon' outside a terminal");
-    let lock=run_lock()?;lock.try_lock_exclusive().context(tr("Another operator is already running"))?;
+    let lock=run_lock()?;
+    if let Err(lock_err) = lock.try_lock_exclusive() {
+        if !daemon && snapshot_path()?.try_exists()? {
+            let mut cfg = OperatorConfig::load().unwrap_or_default();
+            let _ = apply_paas_hosting(&mut cfg);
+            return tui::watch(&snapshot_path()?, &control_socket_path()?, cfg).await;
+        }
+        return Err(lock_err).context(tr("Another operator is already running"));
+    }
     let _=fs::remove_file(status_path()?);
+    let _=fs::remove_file(snapshot_path()?);
     let mut cfg=OperatorConfig::load()?;
+    apply_paas_hosting(&mut cfg)?;
     let portable = portable_profile(file);
     let mut unlocked_node = None;
-    if !mounted_rpc(&mut cfg)? && !cfg.rpc_is_encrypted() && cfg.effective_rpc_url().is_err() {
-        ensure!(!daemon, "Set up your own Solana mainnet HTTPS endpoint with npn rpc before starting the service");
-        // Preserve the first-run RPC prompt before wallet setup, without writing the secret.
-        unlocked_node = configure_rpc(&mut cfg, portable).await?;
-    }
+    let has_rpc = mounted_rpc(&mut cfg)? || cfg.rpc_is_encrypted() || cfg.effective_rpc_url().is_ok();
     let root = data_dir()?;
+    bootstrap_gcp_credentials()?;
     let mut remote = npn_core::privy_store::selected(&root)?;
     let mut local = None;
     if remote.is_none() {
-        local = load(file)?;
-        if local.is_none() {
-            ensure!(!daemon, "Set up a local, Privy or Google Cloud wallet using npn wallet first");
-            let choice = tui::setup_choice()?;
-            if (cfg!(target_os="macos") && choice=="6") || (!cfg!(target_os="macos") && choice=="5") {
-                choose_privy(None).await?;
-                remote = npn_core::privy_store::selected(&root)?;
-            } else if (cfg!(target_os="macos") && choice=="7") || (!cfg!(target_os="macos") && choice=="6") {
-                eprint!("{}", tr("KMS key version path or project/location/ring/key/version: "));
-                io::stderr().flush()?;
-                let mut name = String::new();
-                io::stdin().read_line(&mut name)?;
-                choose_gcp(name.trim(),None).await?;
-                remote = npn_core::privy_store::selected(&root)?;
-            } else {
-                local = Some(first_run_local(file,&choice)?);
-            }
+        if let Some(bootstrapped) = bootstrap_paas_signer(&root).await? {
+            remote = Some(bootstrapped);
+        } else {
+            local = load(file)?;
+        }
+    }
+    let has_wallet = remote.is_some() || local.is_some();
+    if daemon && is_container() && (!has_rpc || !has_wallet) {
+        let mut missing = Vec::new();
+        if !has_rpc {
+            missing.push("NPN_RPC_URL");
+        }
+        if !has_wallet {
+            missing.push("wallet (NPN_GCP_KEY_VERSION + GOOGLE_APPLICATION_CREDENTIALS_JSON, or NPN_PRIVY_APP_ID + NPN_PRIVY_APP_SECRET + NPN_PRIVY_WALLET_ID)");
+        }
+        drop(lock);
+        return run_paas_standby(&missing).await;
+    }
+    if !has_rpc {
+        ensure!(!daemon, "Set up your own Solana mainnet HTTPS endpoint with npn rpc or NPN_RPC_URL before starting the service");
+        // Preserve the first-run RPC prompt before wallet setup, without writing the secret.
+        unlocked_node = configure_rpc(&mut cfg, portable).await?;
+    }
+    if !has_wallet {
+        ensure!(!daemon, "Set up a local, Privy or Google Cloud wallet using npn wallet or env vars first");
+        let choice = tui::setup_choice()?;
+        if (cfg!(target_os="macos") && choice=="6") || (!cfg!(target_os="macos") && choice=="5") {
+            choose_privy(None).await?;
+            remote = npn_core::privy_store::selected(&root)?;
+        } else if (cfg!(target_os="macos") && choice=="7") || (!cfg!(target_os="macos") && choice=="6") {
+            eprint!("{}", tr("KMS key version path or project/location/ring/key/version: "));
+            io::stderr().flush()?;
+            let mut name = String::new();
+            io::stdin().read_line(&mut name)?;
+            choose_gcp(name.trim(),None).await?;
+            remote = npn_core::privy_store::selected(&root)?;
+        } else {
+            local = Some(first_run_local(file,&choice)?);
         }
     }
     let (signer,recovery) = match remote {
@@ -734,13 +980,28 @@ async fn main() -> Result<()> {
     let backend = EngineHandle::start_with_signer(cfg.clone(), signer, node_key).await?;
     let mut events=backend.subscribe(); publish_status(&backend).await?;
     let status_backend=backend.clone();
+    let auto_list = daemon && std::env::var_os("NPN_AUTO_LIST").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let mut auto_list_triggered = false;
     let status_task=tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             tokio::select! {
                 ev = events.recv() => match ev {
                     Err(tokio::sync::broadcast::error::RecvError::Closed)=>break,
-                    Ok(npn_core::EngineEvent::Snapshot(_))|Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{let _=publish_status(&status_backend).await;}
+                    Ok(npn_core::EngineEvent::Snapshot(_))|Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{
+                        let _=publish_status(&status_backend).await;
+                        if auto_list && !auto_list_triggered {
+                            let s = status_backend.snapshot();
+                            if s.balances_known && !s.listed_on_chain {
+                                if let Some(q) = s.listing_quote {
+                                    if q.shortfall(s.sol_lamports) == 0 {
+                                        auto_list_triggered = true;
+                                        let _ = status_backend.send(npn_core::EngineCommand::PublishReviewedListing(q));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _=>{}
                 },
                 _ = tick.tick() => {
@@ -749,16 +1010,28 @@ async fn main() -> Result<()> {
             }
         }
     });
+    #[cfg(unix)]
+    let control_task = if daemon {
+        spawn_control_socket(backend.clone(), control_socket_path()?)
+    } else {
+        None
+    };
     let outcome=if daemon {
         println!("Operator {}\nRelay {}",backend.snapshot().pubkey,backend.snapshot().relay_url);
         shutdown_signal().await.map(|_| false)
     }else{
         tui::run(&backend, recovery, cfg, file).await
     };
+    #[cfg(unix)]
+    if let Some(t) = control_task {
+        t.abort();
+        let _ = fs::remove_file(control_socket_path()?);
+    }
     status_task.abort();
     let _ = status_task.await;
     backend.shutdown().await?;
     let _ = fs::remove_file(status_path()?);
+    let _ = fs::remove_file(snapshot_path()?);
     if outcome? {
         drop(lock);
         drop(backend);

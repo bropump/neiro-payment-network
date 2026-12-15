@@ -430,7 +430,7 @@ pub async fn run_with_auth(
                         }
                     }
                 } else {
-                    if app.modal.is_none() && app.tab == Tab::Activity {
+                    if app.modal.is_none() && app.tab == app::Tab::Activity {
                         match m.kind {
                             MouseEventKind::ScrollDown => scroll(&mut app,true),
                             MouseEventKind::ScrollUp => scroll(&mut app,false),
@@ -921,6 +921,218 @@ fn modal(a:&mut AppState,b:&EngineHandle,auth:&dyn OwnerAuthorizer,k:KeyCode)->R
                 }
                 _ => edit(if *active_field == 1 && matches!(mode, ImportMode::BackupFile) { &mut *passphrase } else { &mut *input }, k),
             }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn send_daemon_control(control_sock: &Path, command: &str) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(control_sock)
+        .await
+        .context("Daemon control socket unavailable")?;
+    stream.write_all(format!("{command}\n").as_bytes()).await?;
+    stream.shutdown().await?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await?;
+    Ok(reply.trim().to_owned())
+}
+
+#[cfg(not(unix))]
+async fn send_daemon_control(_control_sock: &Path, _command: &str) -> Result<String> {
+    anyhow::bail!("Daemon control socket is only available on Unix hosts");
+}
+
+/// Attach the visual Ratatui TUI to an already-running `--daemon` operator via its
+/// local snapshot file and owner-only Unix control socket (e.g., over `railway ssh` or Bunny Console).
+pub async fn watch(snapshot_path: &Path, control_sock: &Path, config: OperatorConfig) -> Result<()> {
+    let raw = std::fs::read(snapshot_path).context("Cannot read live daemon snapshot")?;
+    let initial: npn_core::EngineSnapshot =
+        serde_json::from_slice(&raw).context("Invalid live daemon snapshot")?;
+    enable_raw_mode()?;
+    let mut out = io::stdout();
+    execute!(out, EnterAlternateScreen, EnableMouseCapture, crossterm::cursor::Hide)?;
+    let _screen = Screen;
+    let mut terminal_pointer = pointer::TerminalPointer::default();
+    let mut term = Terminal::new(CrosstermBackend::new(out))?;
+    let mut app = AppState::new(initial, None, config);
+    app.show_toast("Attached to running daemon (read/control via container socket)", false);
+
+    let signal_quit = std::sync::Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let flag = signal_quit.clone();
+        tokio::spawn(async move {
+            let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+            let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = async { if let Some(s) = sigint.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {},
+                _ = async { if let Some(s) = sigterm.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {},
+            }
+            flag.store(true, Ordering::Release);
+        });
+    }
+
+    let mut last_read = std::time::Instant::now() - Duration::from_secs(1);
+    loop {
+        if signal_quit.load(Ordering::Acquire) {
+            break;
+        }
+        if last_read.elapsed() >= Duration::from_millis(350) {
+            last_read = std::time::Instant::now();
+            if let Ok(bytes) = std::fs::read(snapshot_path) {
+                if let Ok(snap) = serde_json::from_slice::<npn_core::EngineSnapshot>(&bytes) {
+                    if let Some(Modal::Join { phase, .. }) = &mut app.modal {
+                        if matches!(phase, app::JoinPhase::Submitting) {
+                            if snap.listed_on_chain {
+                                *phase = app::JoinPhase::Confirmed("Listed on Solana mainnet".into());
+                            } else if let Some(err) = &snap.last_error {
+                                *phase = app::JoinPhase::Failed(err.clone());
+                            }
+                        }
+                    }
+                    app.update_snapshot(snap);
+                }
+            }
+        }
+        app.frame_tick = app.frame_tick.wrapping_add(1);
+        term.draw(|frame| ui::render(frame, &mut app))?;
+        terminal_pointer.update(app.hit.focus().is_some())?;
+        if !event::poll(Duration::from_millis(120))? {
+            continue;
+        }
+        let code = match event::read()? {
+            Event::Key(k) if k.kind == KeyEventKind::Press => {
+                if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                    break;
+                }
+                Some(k.code)
+            }
+            Event::Mouse(m) => match app.hit.track(m) {
+                Some(pointer::HitAction::Key(k)) => Some(k),
+                Some(pointer::HitAction::Filter(filter)) => {
+                    app.activity_filter = filter;
+                    app.activity_scroll = 0;
+                    app.activity_selected = 0;
+                    None
+                }
+                Some(pointer::HitAction::ActivityRow(idx)) => {
+                    app.activity_selected = idx;
+                    None
+                }
+                _ => {
+                    if app.modal.is_none() && app.tab == app::Tab::Activity {
+                        match m.kind {
+                            MouseEventKind::ScrollDown => scroll(&mut app, true),
+                            MouseEventKind::ScrollUp => scroll(&mut app, false),
+                            _ => {}
+                        }
+                    }
+                    None
+                }
+            },
+            _ => None,
+        };
+        let Some(k) = code else { continue };
+        use KeyCode::*;
+        if let Some(modal_ref) = &mut app.modal {
+            if matches!(modal_ref, Modal::Join { phase: app::JoinPhase::Submitting, .. }) {
+                continue;
+            }
+            if k == Esc {
+                app.modal = None;
+                continue;
+            }
+            match modal_ref {
+                Modal::Receive if k == Char('c') => {
+                    if let Ok(copied) = copy_public_text(&app.snapshot.pubkey) {
+                        app.show_toast(localized!("Wallet address {copied}", copied), false);
+                    }
+                }
+                Modal::Help | Modal::Receive if matches!(k, Enter | Char('?')) => {
+                    app.modal = None;
+                }
+                Modal::Join { quote, phase } => match phase {
+                    app::JoinPhase::Review if k == Enter && quote.shortfall(app.snapshot.sol_lamports) == 0 => {
+                        *phase = app::JoinPhase::Submitting;
+                        match send_daemon_control(control_sock, "join").await {
+                            Ok(msg) if msg.starts_with("ok") => {
+                                app.show_toast("Publishing listing via running daemon…", false);
+                            }
+                            Ok(msg) => {
+                                *phase = app::JoinPhase::Failed(msg);
+                            }
+                            Err(e) => {
+                                *phase = app::JoinPhase::Failed(e.to_string());
+                            }
+                        }
+                    }
+                    app::JoinPhase::Failed(_) if k == Enter => {
+                        *phase = app::JoinPhase::Submitting;
+                        match send_daemon_control(control_sock, "join").await {
+                            Ok(msg) if msg.starts_with("ok") => {}
+                            Ok(msg) => *phase = app::JoinPhase::Failed(msg),
+                            Err(e) => *phase = app::JoinPhase::Failed(e.to_string()),
+                        }
+                    }
+                    app::JoinPhase::Confirmed(_) if k == Enter => {
+                        app.modal = None;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            continue;
+        }
+        match k {
+            Char('q') => break,
+            Char('1'..='4') => {
+                if let Char(c) = k {
+                    app.tab = app::Tab::ALL[c as usize - '1' as usize];
+                }
+            }
+            Tab | Right => app.tab = app.tab.next(),
+            BackTab | Left => app.tab = app.tab.prev(),
+            Char('?') => app.modal = Some(Modal::Help),
+            Char('d') if matches!(app.tab, app::Tab::Wallet | app::Tab::Overview) => {
+                app.modal = Some(Modal::Receive);
+            }
+            Char('f') => {
+                app.activity_filter = app.activity_filter.next();
+                app.activity_scroll = 0;
+                app.activity_selected = 0;
+            }
+            Char('j') | Char('k') | Down | Up if app.tab == app::Tab::Activity => {
+                scroll(&mut app, matches!(k, Char('j') | Down));
+            }
+            Char('c') | Char('y') => {
+                let (val, label) = if k == Char('c') {
+                    (&app.snapshot.pubkey, tr("Address"))
+                } else {
+                    (&app.snapshot.relay_url, tr("Listing URL"))
+                };
+                if let Ok(copied) = copy_public_text(val) {
+                    app.show_toast(format!("{label} {copied}"), false);
+                }
+            }
+            Char('r') => match send_daemon_control(control_sock, "refresh").await {
+                Ok(_) => app.show_toast("Requested balance refresh from daemon", false),
+                Err(e) => app.show_toast(e.to_string(), true),
+            },
+            Char('j') => {
+                if app.snapshot.listed_on_chain {
+                    app.show_toast(tr("This operator is already listed"), false);
+                } else if let Some(quote) = app.snapshot.listing_quote {
+                    app.modal = Some(Modal::Join {
+                        quote,
+                        phase: app::JoinPhase::Review,
+                    });
+                } else {
+                    app.show_toast(tr("Refresh to get the current listing cost."), false);
+                }
+            }
+            _ => {}
         }
     }
     Ok(())

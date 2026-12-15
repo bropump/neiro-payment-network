@@ -199,16 +199,50 @@ fn entry(root: &Path, address: Pubkey) -> Result<keyring::Entry> {
     )?)
 }
 
+pub fn env_credentials() -> Result<Option<Credentials>> {
+    if let Ok(raw) = std::env::var("NPN_PRIVY_CREDENTIALS_JSON") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Credentials::decode(trimmed.as_bytes()).map(Some);
+        }
+    }
+    let app_id = std::env::var("NPN_PRIVY_APP_ID").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let app_secret = std::env::var("NPN_PRIVY_APP_SECRET").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let wallet_id = std::env::var("NPN_PRIVY_WALLET_ID").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let auth_key = std::env::var("NPN_PRIVY_AUTH_KEY").ok().map(|s| s.trim().to_owned()).unwrap_or_default();
+    if app_id.is_none() && app_secret.is_none() && wallet_id.is_none() {
+        return Ok(None);
+    }
+    let app_id = app_id.context("Missing NPN_PRIVY_APP_ID")?;
+    let app_secret = app_secret.context("Missing NPN_PRIVY_APP_SECRET")?;
+    let wallet_id = wallet_id.context("Missing NPN_PRIVY_WALLET_ID")?;
+    Ok(Some(Credentials {
+        app_id,
+        app_secret,
+        wallet_id,
+        auth_key,
+    }))
+}
+
 pub fn service_file() -> Result<Credentials> {
     #[cfg(not(unix))]
     {
+        if let Some(c) = env_credentials()? {
+            return Ok(c);
+        }
         anyhow::bail!("Use the native credential store under the Windows service account");
     }
     #[cfg(unix)]
     {
-        let path = std::env::var_os(FILE_ENV)
-            .context("Provide the mounted secret using NPN_PRIVY_CREDENTIALS_FILE")?;
-        read_service_file(Path::new(&path))
+        if let Some(path) = std::env::var_os(FILE_ENV) {
+            return read_service_file(Path::new(&path));
+        }
+        if let Some(c) = env_credentials()? {
+            return Ok(c);
+        }
+        anyhow::bail!(
+            "Provide Privy credentials via NPN_PRIVY_CREDENTIALS_FILE or NPN_PRIVY_APP_ID / NPN_PRIVY_APP_SECRET / NPN_PRIVY_WALLET_ID"
+        );
     }
 }
 
