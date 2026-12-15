@@ -450,7 +450,9 @@ fn bootstrap_gcp_credentials() -> Result<()> {
     if let Ok(json_raw) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS_JSON") {
         let trimmed = json_raw.trim();
         if !trimmed.is_empty() {
-            let adc_path = std::env::temp_dir().join("npn-gcp-adc.json");
+            let shm = Path::new("/dev/shm");
+            let base = if shm.is_dir() { shm.to_path_buf() } else { std::env::temp_dir() };
+            let adc_path = base.join("npn-gcp-adc.json");
             npn_core::config::write_secure_file(&adc_path, trimmed.as_bytes())?;
             std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", &adc_path);
         }
@@ -488,14 +490,9 @@ async fn bootstrap_paas_signer(root: &Path) -> Result<Option<npn_core::privy_sto
     Ok(None)
 }
 
-async fn run_paas_standby(missing: &[&str]) -> Result<()> {
+async fn spawn_standby_http(port: u16) -> Result<(tokio::task::JoinHandle<()>, std::net::SocketAddr)> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let port: u16 = std::env::var("PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(8080);
     let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     let (listener, bound) = match tokio::net::TcpListener::bind(v6).await {
@@ -504,11 +501,7 @@ async fn run_paas_standby(missing: &[&str]) -> Result<()> {
     };
     let health_body = r#"{"ok":true}"#;
     let offline_body = r#"{"error":"Operator offline"}"#;
-    eprintln!("NPN Operator standby mode on http://{bound} — setup required.");
-    eprintln!("Missing: {}", missing.join(", "));
-    eprintln!("Set encrypted platform variables (NPN_RPC_URL + Google Cloud KMS or Privy),");
-    eprintln!("or connect via `railway ssh` / Bunny Console and run `npn`.");
-    let server = tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -541,9 +534,73 @@ async fn run_paas_standby(missing: &[&str]) -> Result<()> {
             });
         }
     });
-    let _ = shutdown_signal().await;
-    server.abort();
-    Ok(())
+    Ok((handle, bound))
+}
+
+fn lock_is_held() -> bool {
+    let Ok(lock) = run_lock() else { return false; };
+    match lock.try_lock_exclusive() {
+        Ok(()) => {
+            let _ = lock.unlock();
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+async fn run_paas_standby(missing: &[&str]) -> Result<()> {
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(8080);
+    let (mut server, bound) = spawn_standby_http(port).await?;
+    let mut server_active = true;
+    let mut saw_interactive = false;
+    eprintln!("NPN Operator standby mode on http://{bound} — setup required.");
+    eprintln!("Missing: {}", missing.join(", "));
+    eprintln!("Set encrypted platform variables (NPN_RPC_URL + Google Cloud KMS or Privy),");
+    eprintln!("or connect via `railway ssh` / Bunny Console and run `npn`.");
+
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(400));
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                server.abort();
+                return Ok(());
+            }
+            _ = tick.tick() => {
+                if lock_is_held() {
+                    if server_active {
+                        server.abort();
+                        let _ = (&mut server).await;
+                        server_active = false;
+                        saw_interactive = true;
+                        eprintln!("Interactive setup detected — released standby port {port}.");
+                    }
+                } else if saw_interactive {
+                    // Interactive TUI exited; re-exec daemon so any newly saved config/wallet activates immediately.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        let err = std::process::Command::new(std::env::current_exe()?)
+                            .args(std::env::args_os().skip(1))
+                            .exec();
+                        return Err(err).context("Could not transition from standby to daemon");
+                    }
+                    #[cfg(not(unix))]
+                    return Ok(());
+                } else if !server_active {
+                    if let Ok((handle, _)) = spawn_standby_http(port).await {
+                        server = handle;
+                        server_active = true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn configure_rpc(cfg: &mut OperatorConfig, portable: bool) -> Result<Option<std::sync::Arc<solana_sdk::signature::Keypair>>> {
