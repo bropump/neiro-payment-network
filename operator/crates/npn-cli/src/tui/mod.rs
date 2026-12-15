@@ -1,6 +1,7 @@
 use crate::language::tr;
 mod language_picker;
 mod palette;
+pub mod onboarding;
 pub mod app;
 pub(crate) mod pointer;
 mod qr;

@@ -139,6 +139,38 @@ struct Restore {
 fn secret(prompt: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
 }
+fn wallet_passphrase_env() -> Result<Option<Zeroizing<String>>> {
+    if let Some(path) = std::env::var_os("NPN_WALLET_PASSPHRASE_FILE") {
+        return Ok(Some(protected_input(Path::new(&path))?));
+    }
+    Ok(std::env::var("NPN_WALLET_PASSPHRASE")
+        .ok()
+        .map(|s| Zeroizing::new(s.trim().to_owned()))
+        .filter(|s| !s.is_empty()))
+}
+
+fn node_passphrase_env() -> Result<Option<Zeroizing<String>>> {
+    if let Some(path) = std::env::var_os("NPN_NODE_PASSPHRASE_FILE") {
+        return Ok(Some(protected_input(Path::new(&path))?));
+    }
+    Ok(std::env::var("NPN_NODE_PASSPHRASE")
+        .ok()
+        .map(|s| Zeroizing::new(s.trim().to_owned()))
+        .filter(|s| !s.is_empty()))
+}
+
+fn load_non_interactive(file: Option<&Path>) -> Result<Option<OperatorWallet>> {
+    match file {
+        Some(p) if p.try_exists()? => match wallet_passphrase_env()? {
+            Some(pass) => Ok(Some(OperatorWallet::restore_encrypted_backup_file(p, &pass)?)),
+            None => Ok(None),
+        },
+        Some(_) => Ok(None),
+        None if is_container() => Ok(None),
+        None => OperatorWallet::load_active(),
+    }
+}
+
 fn load(file: Option<&Path>) -> Result<Option<OperatorWallet>> {
     match file {
         Some(p) if p.try_exists()? => {
@@ -1005,7 +1037,7 @@ async fn main() -> Result<()> {
         if let Some(bootstrapped) = bootstrap_paas_signer(&root).await? {
             remote = Some(bootstrapped);
         } else {
-            local = load(file)?;
+            local = if daemon { load(file)? } else { load_non_interactive(file)? };
         }
     }
     let has_wallet = remote.is_some() || local.is_some();
@@ -1020,44 +1052,69 @@ async fn main() -> Result<()> {
         drop(lock);
         return run_paas_standby(&missing).await;
     }
-    if !has_rpc {
-        ensure!(!daemon, "Set up your own Solana mainnet HTTPS endpoint with npn rpc or NPN_RPC_URL before starting the service");
-        // Preserve the first-run RPC prompt before wallet setup, without writing the secret.
-        unlocked_node = configure_rpc(&mut cfg, portable).await?;
-    }
-    if !has_wallet {
-        ensure!(!daemon, "Set up a local, Privy or Google Cloud wallet using npn wallet or env vars first");
-        let choice = tui::setup_choice()?;
-        if (cfg!(target_os="macos") && choice=="6") || (!cfg!(target_os="macos") && choice=="5") {
-            choose_privy(None).await?;
-            remote = npn_core::privy_store::selected(&root)?;
-        } else if (cfg!(target_os="macos") && choice=="7") || (!cfg!(target_os="macos") && choice=="6") {
-            eprint!("{}", tr("KMS key version path or project/location/ring/key/version: "));
-            io::stderr().flush()?;
-            let mut name = String::new();
-            io::stdin().read_line(&mut name)?;
-            choose_gcp(name.trim(),None).await?;
-            remote = npn_core::privy_store::selected(&root)?;
-        } else {
-            local = Some(first_run_local(file,&choice)?);
+    let node_pass_env = node_passphrase_env()?;
+    let wallet_pass_env = wallet_passphrase_env()?;
+    let node_encrypted = root.join(npn_core::node::ENCRYPTED_NODE).try_exists()?;
+    let needs_visual_onboarding = !daemon
+        && (!has_rpc
+            || !has_wallet
+            || (node_encrypted && node_pass_env.is_none()));
+
+    let (signer, recovery, node_key) = if needs_visual_onboarding {
+        let res = tui::onboarding::run_onboarding(tui::onboarding::OnboardingRequest {
+            cfg,
+            wallet_file: file,
+            portable,
+            is_container: is_container(),
+            has_rpc,
+            remote,
+            local,
+            node_passphrase_env: node_pass_env,
+            wallet_passphrase_env: wallet_pass_env,
+        })
+        .await?;
+        cfg = res.config;
+        (res.signer, res.recovery, res.node_key)
+    } else {
+        if !has_rpc {
+            ensure!(!daemon, "Set up your own Solana mainnet HTTPS endpoint with npn rpc or NPN_RPC_URL before starting the service");
+            unlocked_node = configure_rpc(&mut cfg, portable).await?;
         }
-    }
-    let (signer,recovery) = match remote {
-        Some(choice) => (npn_core::privy_store::signer(&root,&choice).await?, None),
-        None => {
-            let w = local.context("No operator wallet selected")?;
-            let recovery=(!daemon).then(|| tui::app::RecoveryWallet::from_storage(&w, file.map(Path::to_owned)));
-            (w.keypair().into(), recovery)
+        if !has_wallet {
+            ensure!(!daemon, "Set up a local, Privy or Google Cloud wallet using npn wallet or env vars first");
+            let choice = tui::setup_choice()?;
+            if (cfg!(target_os="macos") && choice=="6") || (!cfg!(target_os="macos") && choice=="5") {
+                choose_privy(None).await?;
+                remote = npn_core::privy_store::selected(&root)?;
+            } else if (cfg!(target_os="macos") && choice=="7") || (!cfg!(target_os="macos") && choice=="6") {
+                eprint!("{}", tr("KMS key version path or project/location/ring/key/version: "));
+                io::stderr().flush()?;
+                let mut name = String::new();
+                io::stdin().read_line(&mut name)?;
+                choose_gcp(name.trim(),None).await?;
+                remote = npn_core::privy_store::selected(&root)?;
+            } else {
+                local = Some(first_run_local(file,&choice)?);
+            }
         }
+        let (signer, recovery) = match remote {
+            Some(choice) => (npn_core::privy_store::signer(&root,&choice).await?, None),
+            None => {
+                let w = local.context("No operator wallet selected")?;
+                let recovery=(!daemon).then(|| tui::app::RecoveryWallet::from_storage(&w, file.map(Path::to_owned)));
+                (w.keypair().into(), recovery)
+            }
+        };
+        let node_key = match unlocked_node {
+            Some(key) => key,
+            None => installation_key(portable)?,
+        };
+        if cfg.migrate_rpc(&node_key, portable)? { cfg.save()?; }
+        cfg.unlock_rpc(&node_key)?;
+        use solana_sdk::signature::Signer;
+        cfg.node_id = Some(node_key.pubkey());
+        (signer, recovery, node_key)
     };
-    let node_key = match unlocked_node {
-        Some(key) => key,
-        None => installation_key(portable)?,
-    };
-    if cfg.migrate_rpc(&node_key, portable)? { cfg.save()?; }
-    cfg.unlock_rpc(&node_key)?;
-    use solana_sdk::signature::Signer;
-    cfg.node_id=Some(node_key.pubkey());
     let backend = EngineHandle::start_with_signer(cfg.clone(), signer, node_key).await?;
     let mut events=backend.subscribe(); publish_status(&backend).await?;
     let status_backend=backend.clone();
