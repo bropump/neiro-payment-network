@@ -28,16 +28,16 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-/// Number of upcoming leaders targeted per TPU send (~3.2s across 200ms Alpenglow slots).
-pub const TPU_SEND_FANOUT: usize = 4;
+/// Number of upcoming leaders targeted per TPU send (covers ~4.8s across 200ms Alpenglow slots).
+pub const TPU_SEND_FANOUT: usize = 6;
 /// Number of leaders pre-connected ahead by `WebsocketNodeAddressService` (~8s at 200ms slots).
 pub const TPU_LOOKAHEAD_LEADERS: u8 = 10;
-/// Interval between direct QUIC rebroadcasts (half an Alpenglow 200ms slot).
-pub const TPU_REBROADCAST_INTERVAL: Duration = Duration::from_millis(100);
-/// Wait window before automatically falling back to RPC `sendTransaction` (~4.5 Alpenglow slots).
-pub const TPU_RPC_FALLBACK_AFTER: Duration = Duration::from_millis(900);
-/// Dual-rail confirmation check before triggering RPC fallback (~3 Alpenglow slots).
-pub const TPU_STATUS_CHECK_AT: Duration = Duration::from_millis(600);
+/// Interval between direct QUIC rebroadcasts (sub-half an Alpenglow 200ms slot).
+pub const TPU_REBROADCAST_INTERVAL: Duration = Duration::from_millis(80);
+/// Wait window before a secondary RPC safety-net resend (~3 Alpenglow slots).
+pub const TPU_RPC_FALLBACK_AFTER: Duration = Duration::from_millis(600);
+/// First Alpenglow slot confirmation check (~1 slot) in case WS push lags HTTP state.
+pub const TPU_STATUS_CHECK_AT: Duration = Duration::from_millis(200);
 /// Max time to spend initializing the TPU client on-demand before falling back to RPC.
 const TPU_INIT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Minimum cooldown after a failed TPU init before retrying.

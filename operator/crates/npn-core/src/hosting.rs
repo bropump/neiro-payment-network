@@ -17,7 +17,10 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{atomic::Ordering, Arc, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::Mutex, task::JoinSet};
@@ -69,7 +72,13 @@ impl OperatorTransport {
         self.tasks.shutdown().await;
         rt.connected.store(false, Ordering::Release);
         *rt.relay_origin.write().await = origin;
-        *rt.direct_endpoint.write().await = endpoint;
+        *rt.direct_endpoint.write().await = endpoint.clone();
+        if let Some(ep) = endpoint {
+            let rt_warm = rt.clone();
+            tokio::spawn(async move {
+                let _ = ep.listing_current(&rt_warm).await;
+            });
+        }
         if let Some(listener) = listener {
             rt.connected.store(true, Ordering::Release);
             let _ = rt.signal_tx.send(RelaySignal::Connected);
@@ -113,6 +122,8 @@ pub(crate) struct Endpoint {
     path: String,
     config: OperatorConfig,
     listing: Mutex<Option<(Instant, bool)>>,
+    genesis_verified: AtomicBool,
+    refreshing: AtomicBool,
 }
 
 impl Endpoint {
@@ -123,21 +134,20 @@ impl Endpoint {
             path: reqwest::Url::parse(&config.public_operator_url()?)?.path().to_owned(),
             config: config.clone(),
             listing: Mutex::new(None),
+            genesis_verified: AtomicBool::new(false),
+            refreshing: AtomicBool::new(false),
         }))
     }
 
-    async fn listing_current(&self, rt: &RelayRuntime) -> Result<bool> {
-        let mut cache = self.listing.lock().await;
-        if let Some((until, current)) = *cache {
-            if Instant::now() < until {
-                return Ok(current);
-            }
-        }
+    async fn fetch_listing_fresh(&self, rt: &RelayRuntime) -> Result<bool> {
         let payer = rt.wallet.pubkey();
-        anyhow::ensure!(
-            rt.registry_rpc.get_genesis_hash().await?.to_string() == crate::MAINNET_GENESIS,
-            "Expected mainnet"
-        );
+        if !self.genesis_verified.load(Ordering::Acquire) {
+            anyhow::ensure!(
+                rt.registry_rpc.get_genesis_hash().await?.to_string() == crate::MAINNET_GENESIS,
+                "Expected mainnet"
+            );
+            self.genesis_verified.store(true, Ordering::Release);
+        }
         let account = fetch_on_chain_state(
             &rt.registry_rpc,
             &payer,
@@ -145,11 +155,42 @@ impl Endpoint {
         )
         .await?;
         let current = account.listing_current(&self.config, &payer)?;
-        *cache = Some((
-            Instant::now() + Duration::from_secs(if current { 15 } else { 2 }),
-            current,
-        ));
+        *self.listing.lock().await = Some((Instant::now(), current));
         Ok(current)
+    }
+
+    async fn listing_current(self: &Arc<Self>, rt: &Arc<RelayRuntime>) -> Result<bool> {
+        {
+            let cache = self.listing.lock().await;
+            if let Some((verified_at, current)) = *cache {
+                let age = verified_at.elapsed();
+                if current {
+                    if age < Duration::from_secs(30) {
+                        return Ok(true);
+                    }
+                    // Stale-while-revalidate window (30s..120s): never block live user quotes/payments
+                    // on an on-chain listing re-check; refresh asynchronously in the background.
+                    if age < Duration::from_secs(120) {
+                        if self
+                            .refreshing
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let ep = Arc::clone(self);
+                            let rt_bg = Arc::clone(rt);
+                            tokio::spawn(async move {
+                                let _ = ep.fetch_listing_fresh(&rt_bg).await;
+                                ep.refreshing.store(false, Ordering::Release);
+                            });
+                        }
+                        return Ok(true);
+                    }
+                } else if age < Duration::from_secs(2) {
+                    return Ok(false);
+                }
+            }
+        }
+        self.fetch_listing_fresh(rt).await
     }
 }
 
@@ -236,6 +277,7 @@ async fn serve_with_limiter(
         let rt = rt.clone();
         let limiter = limiter.clone();
         let peer_ip = peer.ip();
+        let _ = stream.set_nodelay(true);
         connections.spawn(async move {
             let service = service_fn(move |req| {
                 let rt = rt.clone();
@@ -251,7 +293,7 @@ async fn serve_with_limiter(
                 }
             });
             let mut http = http1::Builder::new();
-            http.keep_alive(false)
+            http.keep_alive(true)
                 .max_buf_size(16384)
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEADER_READ_TIMEOUT);

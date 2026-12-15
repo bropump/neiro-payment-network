@@ -463,9 +463,36 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                         }
                     }
 
-                    // Blast QUIC to leaders immediately at t=0ms and start rebroadcasting
-                    // BEFORE awaiting the WebSocket signatureSubscribe ACK.
-                    let initial_ok = crate::tpu_sender::send_wire(&sender, wire.clone()).await;
+                    // Triple-rail race at t=0ms:
+                    // 1) Direct-to-TPU QUIC blast (fanout=6)
+                    // 2) Parallel staked SWQoS RPC sendTransaction(skip_preflight=true, max_retries=0)
+                    // 3) WebSocket signatureSubscribe armed in parallel (zero serial WS wait!)
+                    let rpc_parallel = rpc.clone();
+                    let tx_parallel = transaction.clone();
+                    let (rpc_err_tx, mut rpc_err_rx) = oneshot::channel::<String>();
+                    let rpc_race_handle = tokio::spawn(async move {
+                        let fast_cfg = RpcSendTransactionConfig {
+                            skip_preflight: true,
+                            max_retries: Some(0),
+                            ..Default::default()
+                        };
+                        if let Err(e) = rpc_parallel
+                            .send_transaction_with_config(&tx_parallel, fast_cfg)
+                            .await
+                        {
+                            if let Some(cause) = e.get_transaction_error() {
+                                if cause != solana_sdk::transaction::TransactionError::AlreadyProcessed {
+                                    let _ = rpc_err_tx.send(format!("Transaction {sig} rejected: {cause}"));
+                                }
+                            }
+                        }
+                    });
+                    let _rpc_race = AbortOnDrop(Some(rpc_race_handle));
+
+                    let (initial_ok, watch) = tokio::join!(
+                        crate::tpu_sender::send_wire(&sender, wire.clone()),
+                        self.watch(sig, commitment),
+                    );
 
                     let _rebroadcast = if initial_ok {
                         let s = sender.clone();
@@ -473,8 +500,8 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                         let handle = tokio::spawn(async move {
                             let mut iv = tokio::time::interval(crate::tpu_sender::TPU_REBROADCAST_INTERVAL);
                             iv.tick().await;
-                            // Rebroadcast up to 48 times (~12s) until aborted on confirmation.
-                            for _ in 0..48 {
+                            // Rebroadcast up to 60 times until aborted on confirmation.
+                            for _ in 0..60 {
                                 iv.tick().await;
                                 if !crate::tpu_sender::send_wire(&s, w.clone()).await {
                                     break;
@@ -486,40 +513,48 @@ impl TransactionConfirmer for WsTransactionConfirmer {
                         AbortOnDrop(None)
                     };
 
-                    let watch = self.watch(sig, commitment).await;
-
                     if let Some(mut watch) = watch {
                         if let Some(outcome) = watch.ready() {
                             self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
                             return kora_outcome(sig, outcome);
                         }
                         if initial_ok {
-                            if watch.acknowledged_after(send_time) {
+                            // Alpenglow-paced confirmation checks at 200ms and 380ms in case WS
+                            // signatureNotification lags a slot behind HTTP state.
+                            for checkpoint_ms in [200u64, 380u64] {
+                                let target = Duration::from_millis(checkpoint_ms)
+                                    .saturating_sub(send_time.elapsed());
+                                if !target.is_zero() {
+                                    tokio::select! {
+                                        outcome = watch.wait_for(target) => {
+                                            if let Some(outcome) = outcome {
+                                                self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
+                                                return kora_outcome(sig, outcome);
+                                            }
+                                        }
+                                        Ok(err_msg) = &mut rpc_err_rx => {
+                                            return Err(KoraError::RpcError(err_msg));
+                                        }
+                                    }
+                                }
                                 if let Some(outcome) = known_outcome(rpc, sig, commitment).await {
                                     self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
                                     return kora_outcome(sig, outcome);
                                 }
                             }
-                            let check_wait = crate::tpu_sender::TPU_STATUS_CHECK_AT
-                                .saturating_sub(send_time.elapsed());
-                            if !check_wait.is_zero() {
-                                if let Some(outcome) = watch.wait_for(check_wait).await {
-                                    self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
-                                    return kora_outcome(sig, outcome);
-                                }
-                            }
-                            // Dual-rail check at ~1.2s: if TPU already landed and WS lagged,
-                            // return immediately without wasting an RPC fallback send.
-                            if let Some(outcome) = known_outcome(rpc, sig, commitment).await {
-                                self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
-                                return kora_outcome(sig, outcome);
-                            }
                             let remaining = crate::tpu_sender::TPU_RPC_FALLBACK_AFTER
                                 .saturating_sub(send_time.elapsed());
                             if !remaining.is_zero() {
-                                if let Some(outcome) = watch.wait_for(remaining).await {
-                                    self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
-                                    return kora_outcome(sig, outcome);
+                                tokio::select! {
+                                    outcome = watch.wait_for(remaining) => {
+                                        if let Some(outcome) = outcome {
+                                            self.tpu.record_tpu_landed(send_time.elapsed().as_millis() as u64);
+                                            return kora_outcome(sig, outcome);
+                                        }
+                                    }
+                                    Ok(err_msg) = &mut rpc_err_rx => {
+                                        return Err(KoraError::RpcError(err_msg));
+                                    }
                                 }
                             }
                         } else {
