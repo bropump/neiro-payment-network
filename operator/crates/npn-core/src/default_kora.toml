@@ -10,10 +10,11 @@ allowed_programs = [
     "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
     "recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5",
     "dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq",
+    "otcf8Zvc5WQaCnzuz8kJ13Xosp1RvZMJeKKWRqiqs6J",
 ]
 sponsor_only_programs = "All"
 max_signatures = 10
-max_allowed_lamports = 4000000
+max_allowed_lamports = 5000000
 max_priority_fee_lamports = 1000
 allowed_spl_paid_tokens = ["CTg3ZgYx79zrE1MteDVkmkcGniiFrK1hJ6yiabropump"]
 allowed_tokens = ["CTg3ZgYx79zrE1MteDVkmkcGniiFrK1hJ6yiabropump"]

@@ -443,12 +443,17 @@ pub(crate) async fn dispatch_to_kora(rt: &RelayRuntime, body: &Value) -> (Value,
     };
 
     if is_signing {
-        if let Some(code) = reply
-            .get("error")
-            .and_then(|e| e.get("code"))
-            .and_then(Value::as_i64)
-        {
-            if code != -32029 {
+        if let Some(err) = reply.get("error") {
+            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+            // Pre-sign InvalidTransaction rejections cost the operator 0 SOL; only count
+            // post-sign / RPC / on-chain failures toward the global breaker so attackers
+            // cannot DoS-pause legitimate users by spamming malformed transactions across IPs.
+            let is_pre_sign_reject = err
+                .get("data")
+                .and_then(|d| d.get("error_type"))
+                .and_then(Value::as_str)
+                == Some("InvalidTransaction");
+            if code != -32029 && !is_pre_sign_reject {
                 rt.sign_breaker.record_failure(Instant::now());
             }
         }

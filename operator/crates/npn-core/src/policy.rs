@@ -19,10 +19,11 @@ const TEMPLATE: &str = include_str!("default_kora.toml");
 const LISTING_ACCOUNT: &str = "${NPN_LISTING_ACCOUNT}";
 
 /// Core Solana + NPN programs permitted to receive the operator fee-payer account.
-/// Covers Solana Pay, NEIRO P2P + ATA + Memo, NEIRO ID (SPL Record), 0-SOL NEIRO OTC (DvP),
-/// and ALL Solana trading (Jupiter, Pump.fun buy/sell, PumpSwap, Meteora, Raydium, etc.) via
-/// `sponsor_only_programs = "All"` without ever passing the operator wallet into DEX/dApp programs.
-pub const DEFAULT_ALLOWED_PROGRAMS: [&str; 10] = [
+/// Covers Solana Pay, NEIRO P2P + ATA + Memo, NEIRO ID (SPL Record), full 0-SOL NEIRO OTC
+/// (DvP + immutable refund signer `otcf8...`), and ALL Solana trading (Jupiter, Pump.fun
+/// buy/sell, PumpSwap, Meteora, Raydium, etc.) via `sponsor_only_programs = "All"` without
+/// ever passing the operator wallet into DEX/dApp programs.
+pub const DEFAULT_ALLOWED_PROGRAMS: [&str; 11] = [
     "11111111111111111111111111111111",
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
     "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
@@ -33,12 +34,12 @@ pub const DEFAULT_ALLOWED_PROGRAMS: [&str; 10] = [
     "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
     "recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5",
     "dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq",
+    "otcf8Zvc5WQaCnzuz8kJ13Xosp1RvZMJeKKWRqiqs6J",
 ];
 
 /// Opt-in launchpad creation programs (Pump.fun, Pump fee, Meteora DBC, Raydium LaunchLab,
-/// Metaplex Metadata, and OTC refund signer). Use ONLY on a dedicated low-balance wallet.
-pub const LAUNCH_EXTRA_PROGRAMS: [&str; 6] = [
-    "otcf8Zvc5WQaCnzuz8kJ13Xosp1RvZMJeKKWRqiqs6J",
+/// Metaplex Metadata). Use ONLY on a dedicated low-balance wallet.
+pub const LAUNCH_EXTRA_PROGRAMS: [&str; 5] = [
     "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
     "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
     "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN",
@@ -65,7 +66,7 @@ const LEGACY_SEVEN_PROGRAMS: [&str; 7] = [
     "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
 ];
 
-/// Previous v0.11.0 8-program list (omitted SPL Record for NEIRO ID and DvP for 0-SOL NEIRO OTC).
+/// Previous v0.11.0 8-program list (omitted SPL Record, DvP, and otcf8).
 const LEGACY_EIGHT_PROGRAMS: [&str; 8] = [
     "11111111111111111111111111111111",
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
@@ -75,6 +76,20 @@ const LEGACY_EIGHT_PROGRAMS: [&str; 8] = [
     "AddressLookupTab1e1111111111111111111111111",
     "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
     "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
+];
+
+/// Previous v0.11.0 10-program list (omitted immutable OTC refund signer `otcf8...`).
+const LEGACY_TEN_PROGRAMS: [&str; 10] = [
+    "11111111111111111111111111111111",
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+    "ComputeBudget111111111111111111111111111111",
+    "AddressLookupTab1e1111111111111111111111111",
+    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+    "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
+    "recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5",
+    "dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq",
 ];
 
 pub use kora_lib::config::ProgramsConfig;
@@ -221,7 +236,8 @@ fn migrate_legacy_security(doc: &mut DocumentMut) {
         };
         let legacy_seven = array_matches(&LEGACY_SEVEN_PROGRAMS);
         let legacy_eight = array_matches(&LEGACY_EIGHT_PROGRAMS);
-        if legacy_all || legacy_seven || legacy_eight {
+        let legacy_ten = array_matches(&LEGACY_TEN_PROGRAMS);
+        if legacy_all || legacy_seven || legacy_eight || legacy_ten {
             validation.insert(
                 "allowed_programs",
                 value(
@@ -266,15 +282,15 @@ fn migrate_legacy_security(doc: &mut DocumentMut) {
         } else {
             false
         };
-        if (legacy_all || legacy_seven || legacy_eight || had_legacy_transfer)
+        if (legacy_all || legacy_seven || legacy_eight || legacy_ten || had_legacy_transfer)
             && matches!(
                 validation
                     .get("max_allowed_lamports")
                     .and_then(Item::as_integer),
-                Some(50_000_000 | 250_000_000 | 3_000_000)
+                Some(50_000_000 | 250_000_000 | 3_000_000 | 4_000_000)
             )
         {
-            validation.insert("max_allowed_lamports", value(4_000_000));
+            validation.insert("max_allowed_lamports", value(5_000_000));
         }
     }
 }
@@ -510,6 +526,13 @@ fn patch_controls(
                     .is_some_and(|cap| cap < 15_000_000)
             {
                 doc["validation"]["max_allowed_lamports"] = value(15_000_000);
+            } else if !wants_launch
+                && matches!(
+                    doc["validation"]["max_allowed_lamports"].as_integer(),
+                    Some(15_000_000 | 6_000_000)
+                )
+            {
+                doc["validation"]["max_allowed_lamports"] = value(5_000_000);
             }
         }
     }
@@ -656,7 +679,7 @@ mod tests {
         assert!(!k.validation.allowed_programs.is_all());
         assert!(k.validation.sponsor_only_programs.is_all());
         assert_eq!(k.validation.allowed_programs.as_slice().len(), DEFAULT_ALLOWED_PROGRAMS.len());
-        assert_eq!(k.validation.max_allowed_lamports, 4_000_000);
+        assert_eq!(k.validation.max_allowed_lamports, 5_000_000);
         assert_eq!(k.validation.max_priority_fee_lamports, Some(1_000));
         assert!(!k.validation.fee_payer_policy.system.allow_transfer);
         assert!(k.validation.fee_payer_policy.system.allow_create_account);
@@ -696,7 +719,7 @@ mod tests {
         assert!(!k.metrics.enabled);
         assert!(!k.metrics.fee_payer_balance.enabled);
         assert_eq!(k.validation.max_price_staleness_slots, 0);
-        assert_eq!(k.validation.max_allowed_lamports, 4_000_000);
+        assert_eq!(k.validation.max_allowed_lamports, 5_000_000);
         assert_eq!(k.validation.max_priority_fee_lamports, Some(1_000));
         assert!(!k.validation.fee_payer_policy.system.allow_transfer);
         assert!(k.kora.cache.enabled);
@@ -723,7 +746,7 @@ mod tests {
         assert_eq!(migrated.validation.allowed_programs.as_slice().len(), DEFAULT_ALLOWED_PROGRAMS.len());
         assert!(migrated.validation.sponsor_only_programs.is_all());
         assert_eq!(migrated.validation.max_priority_fee_lamports, Some(1_000));
-        assert_eq!(migrated.validation.max_allowed_lamports, 4_000_000);
+        assert_eq!(migrated.validation.max_allowed_lamports, 5_000_000);
         assert!(!migrated.validation.fee_payer_policy.system.allow_transfer);
 
         // Legacy shipped default enabled BOTH metrics + fee_payer_balance; auto-migrates to disabled.
@@ -838,7 +861,7 @@ mod tests {
         ensure_file(&file, &OperatorConfig::default()).unwrap();
         assert!(read(&file, record).unwrap().validation.fee_payer_policy.system.allow_transfer);
 
-        // Switching back to Core 10 re-locks System Transfer and Token-2022 extension flags.
+        // Switching back to Core 11 re-locks System Transfer, Token-2022 extension flags, and resets cap.
         sync_controls(&mut active, &k_launch).unwrap();
         let mut core = active.clone();
         core.sponsorship.programs = ProgramsConfig::Allowlist(
@@ -849,5 +872,6 @@ mod tests {
         assert!(!k_core.validation.fee_payer_policy.system.allow_transfer);
         assert!(!k_core.validation.fee_payer_policy.token_2022.allow_initialize_extension_authority);
         assert!(!k_core.validation.fee_payer_policy.token_2022.allow_update_extension_authority);
+        assert_eq!(k_core.validation.max_allowed_lamports, 5_000_000);
     }
 }

@@ -219,19 +219,51 @@ impl EngineHandle {
 
         // Discover every on-chain SPL Record account owned by this signer so shared-signer
         // sibling listings are always protected in `disallowed_accounts`.
-        if let Ok(Ok(signer_records)) = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::register::fetch_signer_record_accounts(&rpc_client, &payer),
-        )
-        .await
-        {
-            let protected = &mut kora_cfg.validation.disallowed_accounts;
-            for address in signer_records {
-                let addr = address.to_string();
-                if !protected.contains(&addr) {
-                    protected.push(addr);
+        // When SPL Record is allowlisted, fail startup closed if enumeration fails after retries
+        // so sibling listings can never be left unprotected.
+        let mut signer_records = None;
+        let mut last_scan_err = None;
+        for attempt in 0..3 {
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::register::fetch_signer_record_accounts(&rpc_client, &payer),
+            )
+            .await
+            {
+                Ok(Ok(records)) => {
+                    signer_records = Some(records);
+                    break;
+                }
+                Ok(Err(e)) => last_scan_err = Some(e.to_string()),
+                Err(_) => last_scan_err = Some("timed out".into()),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        let spl_record_allowlisted = kora_cfg
+            .validation
+            .allowed_programs
+            .as_slice()
+            .iter()
+            .any(|p| p == crate::config::SPL_RECORD_PROGRAM);
+        match signer_records {
+            Some(records) => {
+                let protected = &mut kora_cfg.validation.disallowed_accounts;
+                for address in records {
+                    let addr = address.to_string();
+                    if !protected.contains(&addr) {
+                        protected.push(addr);
+                    }
                 }
             }
+            None if spl_record_allowlisted => {
+                anyhow::bail!(
+                    "Could not enumerate SPL Record listings for this signer ({}) — refusing to start with SPL Record allowlisted without full listing protection",
+                    last_scan_err.unwrap_or_else(|| "RPC error".into())
+                );
+            }
+            None => {}
         }
 
         // Keep Kora's unauthenticated metrics HTTP port disabled unless explicitly opted in via env.

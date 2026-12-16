@@ -160,7 +160,7 @@ impl Dialog {
         let title = match self.kind {
             Kind::Programs => {
                 panel.actions(&[
-                    (F(1), "[F1] Core 10", self.matches_preset(&[])),
+                    (F(1), "[F1] Core 11", self.matches_preset(&[])),
                     (
                         F(2),
                         "[F2] +Launches (low-SOL wallet)",
@@ -168,7 +168,7 @@ impl Dialog {
                     ),
                 ]);
                 panel.text(
-                    "Core 10 covers payments, NEIRO ID, 0-SOL OTC, and all trading via sponsor_only_programs = All.",
+                    "Core 11 covers payments, NEIRO ID, full 0-SOL OTC, and all trading via sponsor_only_programs = All.",
                     theme::muted_style(),
                 );
                 tr("Programs")
