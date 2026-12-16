@@ -237,9 +237,9 @@ fn migrate_legacy_security(doc: &mut DocumentMut) {
             validation
                 .get("max_priority_fee_lamports")
                 .and_then(Item::as_integer),
-            Some(100_000 | 25_000)
+            Some(100_000 | 25_000 | 0)
         ) {
-            validation.insert("max_priority_fee_lamports", value(0));
+            validation.insert("max_priority_fee_lamports", value(1_000));
         }
         let has_launch_programs = validation
             .get("allowed_programs")
@@ -507,9 +507,9 @@ fn patch_controls(
             if wants_launch
                 && doc["validation"]["max_allowed_lamports"]
                     .as_integer()
-                    .is_some_and(|cap| cap < 6_000_000)
+                    .is_some_and(|cap| cap < 15_000_000)
             {
-                doc["validation"]["max_allowed_lamports"] = value(6_000_000);
+                doc["validation"]["max_allowed_lamports"] = value(15_000_000);
             }
         }
     }
@@ -657,7 +657,7 @@ mod tests {
         assert!(k.validation.sponsor_only_programs.is_all());
         assert_eq!(k.validation.allowed_programs.as_slice().len(), DEFAULT_ALLOWED_PROGRAMS.len());
         assert_eq!(k.validation.max_allowed_lamports, 4_000_000);
-        assert_eq!(k.validation.max_priority_fee_lamports, Some(0));
+        assert_eq!(k.validation.max_priority_fee_lamports, Some(1_000));
         assert!(!k.validation.fee_payer_policy.system.allow_transfer);
         assert!(k.validation.fee_payer_policy.system.allow_create_account);
         assert_eq!(k.validation.max_price_staleness_slots, 0);
@@ -697,7 +697,7 @@ mod tests {
         assert!(!k.metrics.fee_payer_balance.enabled);
         assert_eq!(k.validation.max_price_staleness_slots, 0);
         assert_eq!(k.validation.max_allowed_lamports, 4_000_000);
-        assert_eq!(k.validation.max_priority_fee_lamports, Some(0));
+        assert_eq!(k.validation.max_priority_fee_lamports, Some(1_000));
         assert!(!k.validation.fee_payer_policy.system.allow_transfer);
         assert!(k.kora.cache.enabled);
         assert_eq!(k.kora.cache.url.as_deref(), Some("memory://"));
@@ -722,7 +722,7 @@ mod tests {
         assert!(!migrated.validation.allowed_programs.is_all());
         assert_eq!(migrated.validation.allowed_programs.as_slice().len(), DEFAULT_ALLOWED_PROGRAMS.len());
         assert!(migrated.validation.sponsor_only_programs.is_all());
-        assert_eq!(migrated.validation.max_priority_fee_lamports, Some(0));
+        assert_eq!(migrated.validation.max_priority_fee_lamports, Some(1_000));
         assert_eq!(migrated.validation.max_allowed_lamports, 4_000_000);
         assert!(!migrated.validation.fee_payer_policy.system.allow_transfer);
 
@@ -833,7 +833,7 @@ mod tests {
         assert!(k_launch.validation.fee_payer_policy.system.allow_transfer);
         assert!(k_launch.validation.fee_payer_policy.token_2022.allow_initialize_extension_authority);
         assert!(k_launch.validation.fee_payer_policy.token_2022.allow_update_extension_authority);
-        assert!(k_launch.validation.max_allowed_lamports >= 6_000_000);
+        assert!(k_launch.validation.max_allowed_lamports >= 15_000_000);
         // Re-running ensure_file preserves launch flags while launch programs are present.
         ensure_file(&file, &OperatorConfig::default()).unwrap();
         assert!(read(&file, record).unwrap().validation.fee_payer_policy.system.allow_transfer);
