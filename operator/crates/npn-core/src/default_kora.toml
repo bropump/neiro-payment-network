@@ -8,10 +8,12 @@ allowed_programs = [
     "AddressLookupTab1e1111111111111111111111111",
     "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
     "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
+    "recr1L3PCGKLbckBqMNcJhuuyU1zgo8nBhfLVsJNwr5",
+    "dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq",
 ]
 sponsor_only_programs = "All"
 max_signatures = 10
-max_allowed_lamports = 3000000
+max_allowed_lamports = 4000000
 max_priority_fee_lamports = 0
 allowed_spl_paid_tokens = ["CTg3ZgYx79zrE1MteDVkmkcGniiFrK1hJ6yiabropump"]
 allowed_tokens = ["CTg3ZgYx79zrE1MteDVkmkcGniiFrK1hJ6yiabropump"]

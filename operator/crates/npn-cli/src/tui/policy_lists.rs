@@ -5,7 +5,6 @@ use crossterm::event::KeyCode;
 use npn_core::{
     policy::{
         ProgramsConfig, SponsorshipPolicy, DEFAULT_ALLOWED_PROGRAMS, LAUNCH_EXTRA_PROGRAMS,
-        OTC_EXTRA_PROGRAMS,
     },
     NEIRO_MINT,
 };
@@ -134,8 +133,7 @@ impl Dialog {
         self.error = None;
         match key {
             F(1) if self.kind == Kind::Programs => self.apply_preset(&[]),
-            F(2) if self.kind == Kind::Programs => self.apply_preset(&OTC_EXTRA_PROGRAMS),
-            F(5) if self.kind == Kind::Programs => self.apply_preset(&LAUNCH_EXTRA_PROGRAMS),
+            F(2) if self.kind == Kind::Programs => self.apply_preset(&LAUNCH_EXTRA_PROGRAMS),
             Enter => match self.save(current) {
                 Ok(next) => return Some(next),
                 Err(err) => self.error = Some(err.to_string()),
@@ -162,16 +160,15 @@ impl Dialog {
         let title = match self.kind {
             Kind::Programs => {
                 panel.actions(&[
-                    (F(1), "[F1] Core 8", self.matches_preset(&[])),
-                    (F(2), "[F2] +OTC", self.matches_preset(&OTC_EXTRA_PROGRAMS)),
+                    (F(1), "[F1] Core 10", self.matches_preset(&[])),
                     (
-                        F(5),
-                        "[F5] +Launches",
+                        F(2),
+                        "[F2] +Launches (low-SOL wallet)",
                         self.matches_preset(&LAUNCH_EXTRA_PROGRAMS),
                     ),
                 ]);
                 panel.text(
-                    "Other programs run via sponsor_only_programs = All without fee-payer access.",
+                    "Core 10 covers payments, NEIRO ID, 0-SOL OTC, and all trading via sponsor_only_programs = All.",
                     theme::muted_style(),
                 );
                 tr("Programs")
@@ -248,16 +245,8 @@ mod tests {
 
         let mut dialog = Dialog::programs(&next);
         dialog.key(KeyCode::F(2), &next);
-        let otc = dialog.key(KeyCode::Enter, &next).unwrap();
-        assert!(!otc.programs.is_all());
-        assert_eq!(
-            otc.programs.as_slice().len(),
-            DEFAULT_ALLOWED_PROGRAMS.len() + OTC_EXTRA_PROGRAMS.len()
-        );
-
-        let mut dialog = Dialog::programs(&otc);
-        dialog.key(KeyCode::F(5), &otc);
-        let launches = dialog.key(KeyCode::Enter, &otc).unwrap();
+        let launches = dialog.key(KeyCode::Enter, &next).unwrap();
+        assert!(!launches.programs.is_all());
         assert_eq!(
             launches.programs.as_slice().len(),
             DEFAULT_ALLOWED_PROGRAMS.len() + LAUNCH_EXTRA_PROGRAMS.len()
