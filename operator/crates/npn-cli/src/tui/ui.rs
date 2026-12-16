@@ -785,7 +785,7 @@ fn render_modal(
             ])
             .areas(inner);
             frame.render_widget(
-                Paragraph::new(tr("Choose a passphrase of at least 8 characters."))
+                Paragraph::new(tr("Choose a passphrase of at least 12 characters."))
                     .style(theme::muted_style())
                     .wrap(Wrap { trim: false }),
                 hint,

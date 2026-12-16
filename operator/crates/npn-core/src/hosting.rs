@@ -450,7 +450,7 @@ async fn handle(req: Request<Incoming>, rt: Arc<RelayRuntime>) -> Result<Reply, 
     let method = body["method"].as_str().unwrap_or("");
     let bootstrap = matches!(
         method,
-        "npnOperatorProof" | "getConfig" | "getVersion" | "getPayerSigner" | "liveness"
+        "getConfig" | "getVersion" | "getPayerSigner" | "liveness"
     );
     let public = bootstrap
         || matches!(

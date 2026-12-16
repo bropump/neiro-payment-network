@@ -122,6 +122,30 @@ fn migrate_legacy_staleness(doc: &mut DocumentMut) {
     }
 }
 
+/// Migrate legacy default `[metrics] enabled = true` + `[metrics.fee_payer_balance] enabled = true`
+/// so upgraded desktop/server nodes do not silently bind an unauthenticated metrics port on 127.0.0.1:8080.
+fn migrate_legacy_metrics(doc: &mut DocumentMut) {
+    let Some(metrics) = doc.get_mut("metrics").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    let metrics_on = metrics.get("enabled").and_then(Item::as_bool) == Some(true);
+    let balance_on = metrics
+        .get("fee_payer_balance")
+        .and_then(Item::as_table_like)
+        .and_then(|t| t.get("enabled"))
+        .and_then(Item::as_bool)
+        == Some(true);
+    if metrics_on && balance_on {
+        metrics.insert("enabled", value(false));
+        if let Some(bal) = metrics
+            .get_mut("fee_payer_balance")
+            .and_then(Item::as_table_like_mut)
+        {
+            bal.insert("enabled", value(false));
+        }
+    }
+}
+
 /// Migrate legacy `allowed_programs = "All"` (which disables Kora's fee-payer participation gate
 /// and exposes the sponsor wallet to arbitrary-program drains) to the safe core allowlist +
 /// `sponsor_only_programs = "All"`, and tighten the legacy 100k priority-fee cap to 25k.
@@ -167,11 +191,13 @@ pub fn ensure_file(path: &Path, legacy: &OperatorConfig) -> Result<()> {
                 managed_cache(&mut doc, managed_redis)?;
                 migrate_legacy_staleness(&mut doc);
                 migrate_legacy_security(&mut doc);
+                migrate_legacy_metrics(&mut doc);
                 updated = doc.to_string();
             } else if let Ok(mut doc) = updated.parse::<DocumentMut>() {
                 migrate_legacy_cache(&mut doc);
                 migrate_legacy_staleness(&mut doc);
                 migrate_legacy_security(&mut doc);
+                migrate_legacy_metrics(&mut doc);
                 updated = doc.to_string();
             }
             if updated != existing {
@@ -552,6 +578,16 @@ mod tests {
         assert!(!migrated.validation.allowed_programs.is_all());
         assert!(migrated.validation.sponsor_only_programs.is_all());
         assert_eq!(migrated.validation.max_priority_fee_lamports, Some(25_000));
+
+        // Legacy shipped default enabled BOTH metrics + fee_payer_balance; auto-migrates to disabled.
+        let mut legacy_metrics: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
+        legacy_metrics["metrics"]["enabled"] = value(true);
+        legacy_metrics["metrics"]["fee_payer_balance"]["enabled"] = value(true);
+        fs::write(&file, legacy_metrics.to_string()).unwrap();
+        ensure_file(&file, &OperatorConfig::default()).unwrap();
+        let migrated_metrics = read(&file, record).unwrap();
+        assert!(!migrated_metrics.metrics.enabled);
+        assert!(!migrated_metrics.metrics.fee_payer_balance.enabled);
 
         // Explicit operator opt-in is preserved on subsequent runs.
         let mut doc: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();

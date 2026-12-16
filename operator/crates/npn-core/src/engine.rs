@@ -217,6 +217,29 @@ impl EngineHandle {
             });
         }
 
+        // Discover every on-chain SPL Record account owned by this signer so shared-signer
+        // sibling listings are always protected in `disallowed_accounts`.
+        if let Ok(Ok(signer_records)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::register::fetch_signer_record_accounts(&rpc_client, &payer),
+        )
+        .await
+        {
+            let protected = &mut kora_cfg.validation.disallowed_accounts;
+            for address in signer_records {
+                let addr = address.to_string();
+                if !protected.contains(&addr) {
+                    protected.push(addr);
+                }
+            }
+        }
+
+        // Keep Kora's unauthenticated metrics HTTP port disabled unless explicitly opted in via env.
+        if std::env::var_os("NPN_ENABLE_METRICS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            kora_cfg.metrics.enabled = false;
+            kora_cfg.metrics.fee_payer_balance.enabled = false;
+        }
+
         let api_key = format!("{:032x}", rand::random::<u128>());
         kora_cfg.kora.auth.api_keys.get_or_insert_with(Vec::new).push(api_key.clone());
         let use_kora_cache = kora_cfg.kora.cache.enabled;
@@ -584,8 +607,7 @@ impl EngineHandle {
                                     continue;
                                 }
                                 let mut next=active_config.clone();
-                                let key = next.rpc_is_encrypted().then_some(relay_bg.node_key.as_ref());
-                                if let Err(e) = next.set_rpc(&new_custom, key) {
+                                if let Err(e) = next.set_rpc(&new_custom, Some(relay_bg.node_key.as_ref())) {
                                     let _ = events_bg.send(EngineEvent::Error(e.to_string()));
                                     continue;
                                 }

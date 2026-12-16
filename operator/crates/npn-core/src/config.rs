@@ -223,13 +223,14 @@ impl OperatorConfig {
         Ok(())
     }
 
-    /// Convert legacy settings only after unlock. A formerly copied mounted secret
-    /// is removed, never re-wrapped. An independent saved endpoint is retained.
-    pub fn migrate_rpc(&mut self, node: &Keypair, portable: bool) -> Result<bool> {
+    /// Convert legacy plaintext RPC settings to AES-256-GCM encrypted storage on all
+    /// platforms (desktop OS keychain node key or container encrypted node key). A
+    /// formerly copied mounted secret is removed, never re-wrapped.
+    pub fn migrate_rpc(&mut self, node: &Keypair, _portable: bool) -> Result<bool> {
         let Some(old) = self.custom_rpc_url.as_deref() else { return Ok(false); };
         if self.rpc_mounted && self.rpc_endpoint() == Some(old.trim()) {
             self.custom_rpc_url = None;
-        } else if portable {
+        } else {
             ensure!(!self.rpc_is_encrypted(), "Conflicting saved RPC settings");
             let mut next = self.clone();
             next.rpc_mounted = false;
@@ -237,7 +238,7 @@ impl OperatorConfig {
             if !self.rpc_mounted { self.rpc_session = next.rpc_session; }
             self.rpc_credential = next.rpc_credential;
             self.custom_rpc_url = None;
-        } else { return Ok(false); }
+        }
         Ok(true)
     }
 
@@ -638,13 +639,16 @@ mod rpc_credential_tests {
     }
 
     #[test]
-    fn native_profile_is_unchanged_and_jupiter_cannot_decrypt_rpc() {
+    fn native_profile_migrates_plaintext_rpc_and_jupiter_cannot_decrypt_rpc() {
         let node = Keypair::new();
         let mut cfg = OperatorConfig::default();
         cfg.custom_rpc_url = Some(SAVED.into());
-        assert!(!cfg.migrate_rpc(&node, false).unwrap());
-        assert_eq!(cfg.custom_rpc_url.as_deref(), Some(SAVED));
-        cfg.set_rpc(SAVED, Some(&node)).unwrap();
+        assert!(cfg.migrate_rpc(&node, false).unwrap());
+        assert!(cfg.custom_rpc_url.is_none());
+        assert!(cfg.rpc_is_encrypted());
+        assert_eq!(cfg.effective_rpc_url().unwrap(), SAVED);
+        let raw = toml::to_string(&cfg).unwrap();
+        assert!(!raw.contains("private-old-provider-key") && !raw.contains("custom_rpc_url"));
         let bytes = STANDARD.decode(cfg.rpc_credential.as_ref().unwrap()).unwrap();
         let other = crate::prices::credential_cipher(&node, b"NPN-Operator Jupiter API key v1").unwrap();
         assert!(other.decrypt(Nonce::from_slice(&bytes[..12]), &bytes[12..]).is_err());

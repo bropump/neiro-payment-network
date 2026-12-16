@@ -217,19 +217,13 @@ impl OwnerAuthorizer for CliOwnerAuthorizer {
             };
             let run_tty = || {
                 let is_tty = io::stdin().is_terminal() && io::stderr().is_terminal();
+                let node_key = npn_core::owner_auth::user_protected_node_key();
                 authorize_headless_with(
                     reason,
                     self.portable_file.as_deref(),
+                    node_key.as_deref(),
                     is_tty,
                     |prompt| rpassword::prompt_password(prompt),
-                    |prompt| {
-                        let mut err = io::stderr();
-                        write!(err, "{prompt}")?;
-                        err.flush()?;
-                        let mut answer = String::new();
-                        io::stdin().read_line(&mut answer)?;
-                        Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
-                    },
                 )
             };
             let env = detect_linux_auth_env(self.portable_file.is_some());
@@ -756,7 +750,7 @@ async fn configure_rpc(cfg: &mut OperatorConfig, portable: bool) -> Result<Optio
                 println!("Mounted RPC verified. Keep NPN_RPC_URL_FILE set when starting the operator.");
                 return Ok(None);
             }
-            let node = if portable || cfg.rpc_is_encrypted() { Some(installation_key(portable)?) } else { None };
+            let node = Some(installation_key(portable)?);
             cfg.set_rpc(&value, node.as_deref())?;
             cfg.save()?;
             println!("{}", localized!("Mainnet verified. Saved {}.", cfg.rpc_display_url()));

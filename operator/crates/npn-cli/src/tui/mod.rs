@@ -98,19 +98,13 @@ impl TuiOwnerAuthorizer {
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen, crossterm::cursor::Show);
         let is_tty = io::stdin().is_terminal() && io::stderr().is_terminal();
+        let node_key = npn_core::owner_auth::user_protected_node_key();
         let res = npn_core::owner_auth::authorize_headless_with(
             reason,
             self.portable_file.as_deref(),
+            node_key.as_deref(),
             is_tty,
             |prompt| rpassword::prompt_password(prompt),
-            |prompt| {
-                let mut err = io::stderr();
-                write!(err, "{prompt}")?;
-                err.flush()?;
-                let mut answer = String::new();
-                io::stdin().read_line(&mut answer)?;
-                Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
-            },
         );
         let _ = enable_raw_mode();
         let _ = enter_screen(&mut io::stdout(), true);

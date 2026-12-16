@@ -13,8 +13,12 @@ use anyhow::{anyhow, ensure, Context, Result};
 #[cfg(test)]
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::{json, Value};
+use solana_account_decoder_client_types::{UiAccountEncoding, UiDataSliceConfig};
 use solana_commitment_config::CommitmentConfig;
-use solana_rpc_client::api::config::RpcSendTransactionConfig;
+use solana_rpc_client::api::{
+    config::{RpcAccountInfoConfig, RpcProgramAccountsConfig, RpcSendTransactionConfig},
+    filter::{Memcmp, RpcFilterType},
+};
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk::{
     instruction::{AccountMeta, Instruction},
@@ -82,6 +86,38 @@ fn node_seed(node: &Pubkey) -> String {
 pub(crate) fn node_record_address(payer: &Pubkey, node: &Pubkey) -> Result<Pubkey> {
     ensure!(payer != node, "The installation key must be independent of its wallet");
     Ok(Pubkey::create_with_seed(payer, &node_seed(node), &SPL_RECORD_PROGRAM.parse()?)?)
+}
+
+/// Discover every on-chain SPL Record account whose authority (bytes 1..33) is `payer`.
+/// Uses a zero-length `data_slice` so only account pubkeys are transferred.
+/// Guarantees every listing sharing `payer` (legacy v5/v6 + all v7 node records) is
+/// added to `disallowed_accounts` on startup even when multiple nodes share a signer.
+pub async fn fetch_signer_record_accounts(
+    rpc: &RpcClient,
+    payer: &Pubkey,
+) -> Result<Vec<Pubkey>> {
+    let program = Pubkey::from_str(SPL_RECORD_PROGRAM)?;
+    let config = RpcProgramAccountsConfig {
+        filters: Some(vec![RpcFilterType::Memcmp(Memcmp::new_raw_bytes(
+            1,
+            payer.to_bytes().to_vec(),
+        ))]),
+        account_config: RpcAccountInfoConfig {
+            encoding: Some(UiAccountEncoding::Base64),
+            data_slice: Some(UiDataSliceConfig {
+                offset: 0,
+                length: 0,
+            }),
+            commitment: Some(CommitmentConfig::confirmed()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let accounts = rpc
+        .get_program_ui_accounts_with_config(&program, config)
+        .await
+        .context("Failed to enumerate SPL Record accounts for operator signer")?;
+    Ok(accounts.into_iter().map(|(pubkey, _)| pubkey).collect())
 }
 
 fn node_from_url(url: &str) -> Option<Pubkey> {
@@ -1620,5 +1656,75 @@ mod tests {
         let sig = Signature::try_from(&net.wires[0][1..65]).unwrap();
         assert!(err.to_string().contains("expired"));
         assert!(err.to_string().contains(&sig.to_string()));
+    }
+
+    #[tokio::test]
+    async fn fetch_signer_record_accounts_enumerates_all_authority_listings() {
+        use solana_rpc_client::rpc_sender::RpcTransportStats;
+        use solana_rpc_client::nonblocking::rpc_client::RpcClient as AsyncRpcClient;
+        let payer = Pubkey::new_unique();
+        let rec1 = Pubkey::new_unique();
+        let rec2 = Pubkey::new_unique();
+        let captured = Arc::new(std::sync::Mutex::new(None::<Value>));
+        let cap_clone = captured.clone();
+        struct MockGpa {
+            rec1: Pubkey,
+            rec2: Pubkey,
+            captured: Arc<std::sync::Mutex<Option<Value>>>,
+        }
+        #[async_trait::async_trait]
+        impl solana_rpc_client::rpc_sender::RpcSender for MockGpa {
+            async fn send(
+                &self,
+                request: solana_rpc_client::api::request::RpcRequest,
+                params: Value,
+            ) -> solana_rpc_client::api::client_error::Result<Value> {
+                assert_eq!(request, solana_rpc_client::api::request::RpcRequest::GetProgramAccounts);
+                *self.captured.lock().unwrap() = Some(params);
+                Ok(json!([
+                    {
+                        "pubkey": self.rec1.to_string(),
+                        "account": {
+                            "lamports": 1000,
+                            "data": ["", "base64"],
+                            "owner": SPL_RECORD_PROGRAM,
+                            "executable": false,
+                            "rentEpoch": 0
+                        }
+                    },
+                    {
+                        "pubkey": self.rec2.to_string(),
+                        "account": {
+                            "lamports": 1000,
+                            "data": ["", "base64"],
+                            "owner": SPL_RECORD_PROGRAM,
+                            "executable": false,
+                            "rentEpoch": 0
+                        }
+                    }
+                ]))
+            }
+            fn get_transport_stats(&self) -> RpcTransportStats {
+                RpcTransportStats::default()
+            }
+            fn url(&self) -> String {
+                "http://mock".into()
+            }
+        }
+        let rpc = AsyncRpcClient::new_sender(
+            MockGpa {
+                rec1,
+                rec2,
+                captured: cap_clone,
+            },
+            solana_rpc_client::rpc_client::RpcClientConfig::default(),
+        );
+        let found = fetch_signer_record_accounts(&rpc, &payer).await.unwrap();
+        assert_eq!(found, vec![rec1, rec2]);
+        let params = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(params[0], SPL_RECORD_PROGRAM);
+        assert_eq!(params[1]["filters"][0]["memcmp"]["offset"], 1);
+        assert_eq!(params[1]["dataSlice"]["offset"], 0);
+        assert_eq!(params[1]["dataSlice"]["length"], 0);
     }
 }

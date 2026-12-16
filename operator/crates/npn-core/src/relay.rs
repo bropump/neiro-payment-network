@@ -283,7 +283,7 @@ pub(crate) async fn dispatch_to_kora(rt: &RelayRuntime, body: &Value) -> (Value,
         },None);
     }
     if !matches!(method.as_str(), "getConfig" | "getVersion" | "getPayerSigner" | "getBlockhash" |
-        "getSupportedTokens" | "liveness" | "npnOperatorProof" | "estimateTransactionFee" |
+        "getSupportedTokens" | "liveness" | "estimateTransactionFee" |
         "signTransaction" | "signAndSendTransaction") {
         return (json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported Kora method"}}),None);
     }

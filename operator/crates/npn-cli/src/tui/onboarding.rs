@@ -842,7 +842,7 @@ fn finalize_with_wallet(
         npn_core::node::load_or_create(&root, None)?
     };
     if let Some(rpc_url) = pending_rpc {
-        cfg.set_rpc(rpc_url, if portable || cfg.rpc_is_encrypted() { Some(node_key.as_ref()) } else { None })?;
+        cfg.set_rpc(rpc_url, Some(node_key.as_ref()))?;
         cfg.save()?;
     } else {
         if cfg.migrate_rpc(&node_key, portable)? {
@@ -891,7 +891,7 @@ fn finalize_with_remote_node(
     node_key: Arc<Keypair>,
 ) -> Result<OnboardingResult> {
     if let Some(rpc_url) = pending_rpc {
-        cfg.set_rpc(rpc_url, if portable || cfg.rpc_is_encrypted() { Some(node_key.as_ref()) } else { None })?;
+        cfg.set_rpc(rpc_url, Some(node_key.as_ref()))?;
         cfg.save()?;
     } else {
         if cfg.migrate_rpc(&node_key, portable)? {
@@ -1350,8 +1350,8 @@ pub async fn run_onboarding(req: OnboardingRequest<'_>) -> Result<OnboardingResu
                                 *active_field = 1;
                                 continue;
                             }
-                            if passphrase.len() < 8 {
-                                *error = Some("Use at least 8 characters for your passphrase (16+ recommended).".into());
+                            if passphrase.len() < 12 {
+                                *error = Some("Use at least 12 characters for your passphrase (16+ recommended).".into());
                                 continue;
                             }
                             if passphrase.as_str() != confirm.as_str() {

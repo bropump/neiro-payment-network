@@ -1,7 +1,10 @@
 //! Fresh native OS owner authentication for wallet recovery and operator-initiated swaps.
 //! Background Kora sponsorship runs independently.
 
-use std::{fmt, path::Path};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinuxAuthEnv {
@@ -46,47 +49,73 @@ pub fn detect_linux_auth_env(portable_wallet: bool) -> LinuxAuthEnv {
     }
 }
 
+/// Returns the path to `installation-key.encrypted` ONLY when it is protected by a
+/// user-chosen passphrase (i.e. no auto-generated `node-passphrase.local` sits beside it).
+pub fn user_protected_node_key() -> Option<PathBuf> {
+    let dir = crate::config::data_dir().ok()?;
+    user_protected_node_key_in(&dir)
+}
+
+/// Directory-scoped helper for [`user_protected_node_key`] (also used in tests).
+pub fn user_protected_node_key_in(dir: &Path) -> Option<PathBuf> {
+    let encrypted = dir.join(crate::node::ENCRYPTED_NODE);
+    let auto_pass = dir.join("node-passphrase.local");
+    if encrypted.exists() && !auto_pass.exists() {
+        Some(encrypted)
+    } else {
+        None
+    }
+}
+
 /// Interactive headless/portable owner confirmation used on Docker & headless Linux.
 ///
 /// - When `wallet_file` points to an existing encrypted `.npn-wallet`, verifies the
 ///   operator's wallet passphrase freshly against that file.
-/// - Otherwise (e.g. Privy, GCP KMS, or keyring wallet in a container/SSH session),
-///   requires explicit interactive confirmation (`yes`) on the attached TTY.
-pub fn authorize_headless_with<FPass, FConfirm>(
+/// - Otherwise, when `node_key_file` points to a user-passphrase-protected
+///   `installation-key.encrypted` (no sibling `node-passphrase.local`), verifies
+///   the operator's installation key passphrase freshly against that file.
+/// - Otherwise fails closed — plain `yes` confirmation is never accepted for
+///   withdrawals, swaps, or recovery exports.
+pub fn authorize_headless_with<FPass>(
     reason: &str,
     wallet_file: Option<&Path>,
+    node_key_file: Option<&Path>,
     is_tty: bool,
     mut prompt_passphrase: FPass,
-    mut prompt_confirm: FConfirm,
 ) -> Result<(), OwnerAuthError>
 where
     FPass: FnMut(&str) -> std::io::Result<String>,
-    FConfirm: FnMut(&str) -> std::io::Result<String>,
 {
     if !is_tty {
         return Err(OwnerAuthError::Unavailable(
             "An interactive terminal is required for owner confirmation".into(),
         ));
     }
-    if let Some(path) = wallet_file.filter(|p| p.exists()) {
-        let prompt = format!("{reason}\nEnter wallet passphrase to confirm (blank to cancel): ");
+    let verify_file = |path: &Path, label: &str, prompt_passphrase: &mut FPass| {
+        let prompt = format!("{reason}\nEnter {label} passphrase to confirm (blank to cancel): ");
         let pass = prompt_passphrase(&prompt)
             .map_err(|e| OwnerAuthError::Failed(format!("Could not read passphrase: {e}")))?;
         if pass.is_empty() {
             return Err(OwnerAuthError::Cancelled);
         }
         crate::wallet::OperatorWallet::restore_encrypted_backup_file(path, &pass)
-            .map_err(|_| OwnerAuthError::Failed("Incorrect wallet passphrase".into()))?;
-        return Ok(());
-    }
-    let prompt = format!("{reason}\nType 'yes' to confirm: ");
-    let answer = prompt_confirm(&prompt)
-        .map_err(|e| OwnerAuthError::Failed(format!("Could not read confirmation: {e}")))?;
-    if matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+            .map_err(|_| OwnerAuthError::Failed(format!("Incorrect {label} passphrase")))?;
         Ok(())
-    } else {
-        Err(OwnerAuthError::Cancelled)
+    };
+    if let Some(path) = wallet_file.filter(|p| p.exists()) {
+        return verify_file(path, "wallet", &mut prompt_passphrase);
     }
+    if let Some(path) = node_key_file.filter(|p| {
+        p.exists()
+            && !p
+                .parent()
+                .is_some_and(|dir| dir.join("node-passphrase.local").exists())
+    }) {
+        return verify_file(path, "installation key", &mut prompt_passphrase);
+    }
+    Err(OwnerAuthError::Unavailable(
+        "Headless owner authorization requires a wallet passphrase or a passphrase-protected installation key (plain 'yes' confirmation is disabled)".into(),
+    ))
 }
 
 /// Runs a primary authorizer and invokes `fallback` ONLY when the primary reports
@@ -341,7 +370,8 @@ mod platform {
 
     fn headless_tty_confirm(reason: &str) -> Result<(), OwnerAuthError> {
         let is_tty = io::stdin().is_terminal() && io::stderr().is_terminal();
-        authorize_headless_with(reason, None, is_tty, read_tty_line, read_tty_line)
+        let node_key = super::user_protected_node_key();
+        authorize_headless_with(reason, None, node_key.as_deref(), is_tty, read_tty_line)
     }
 
     pub fn authorize(reason: &str) -> Result<(), OwnerAuthError> {
@@ -510,9 +540,9 @@ mod headless_tests {
             authorize_headless_with(
                 "Withdraw 0.1 SOL",
                 Some(&wallet_path),
+                None,
                 true,
                 |_| Ok("correct-horse-battery".into()),
-                |_| panic!("confirm prompt should not run when wallet file is verified"),
             ),
             Ok(())
         );
@@ -520,9 +550,9 @@ mod headless_tests {
             authorize_headless_with(
                 "Withdraw 0.1 SOL",
                 Some(&wallet_path),
+                None,
                 true,
                 |_| Ok("wrong-passphrase".into()),
-                |_| unreachable!(),
             ),
             Err(OwnerAuthError::Failed(_))
         ));
@@ -530,35 +560,66 @@ mod headless_tests {
             authorize_headless_with(
                 "Withdraw 0.1 SOL",
                 Some(&wallet_path),
+                None,
                 true,
                 |_| Ok(String::new()),
-                |_| unreachable!(),
             ),
             Err(OwnerAuthError::Cancelled)
         );
     }
 
     #[test]
-    fn headless_tty_confirmation_works_without_wallet_file_and_respects_polkit_denials() {
+    fn headless_requires_installation_passphrase_and_refuses_plain_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let _ = crate::node::load_or_create(dir.path(), Some("installation-secret-pass")).unwrap();
+        let node_key_path = user_protected_node_key_in(dir.path()).unwrap();
+
+        // Privy / KMS headless confirmation verifies the user-chosen installation key passphrase.
         assert_eq!(
             authorize_headless_with(
-                "Leave network",
+                "Withdraw 0.1 SOL",
                 None,
+                Some(&node_key_path),
                 true,
-                |_| unreachable!(),
                 |prompt| {
-                    assert!(prompt.contains("Leave network"));
-                    Ok("yes".into())
+                    assert!(prompt.contains("installation key passphrase"));
+                    Ok("installation-secret-pass".into())
                 },
             ),
             Ok(())
         );
-        assert_eq!(
-            authorize_headless_with("Leave network", None, true, |_| unreachable!(), |_| Ok("no".into())),
-            Err(OwnerAuthError::Cancelled)
-        );
         assert!(matches!(
-            authorize_headless_with("Leave network", None, false, |_| unreachable!(), |_| unreachable!()),
+            authorize_headless_with(
+                "Withdraw 0.1 SOL",
+                None,
+                Some(&node_key_path),
+                true,
+                |_| Ok("yes".into()),
+            ),
+            Err(OwnerAuthError::Failed(_))
+        ));
+
+        // If an auto-generated node-passphrase.local sits beside the key, fail closed (no bypass).
+        std::fs::write(dir.path().join("node-passphrase.local"), "auto-generated").unwrap();
+        assert!(user_protected_node_key_in(dir.path()).is_none());
+        assert!(matches!(
+            authorize_headless_with(
+                "Withdraw 0.1 SOL",
+                None,
+                Some(&node_key_path),
+                true,
+                |_| unreachable!("must not prompt when passphrase file is auto-generated"),
+            ),
+            Err(OwnerAuthError::Unavailable(_))
+        ));
+
+        // Without any passphrase-protected file, never accept 'yes' — fail closed.
+        assert!(matches!(
+            authorize_headless_with("Leave network", None, None, true, |_| unreachable!()),
+            Err(OwnerAuthError::Unavailable(_))
+        ));
+        assert!(matches!(
+            authorize_headless_with("Leave network", None, None, false, |_| unreachable!()),
             Err(OwnerAuthError::Unavailable(_))
         ));
         // Explicit cancellation or failure from Polkit must never be bypassed by fallback.

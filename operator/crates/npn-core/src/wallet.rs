@@ -30,6 +30,10 @@ const LEGACY_MAC_KEYCHAIN_SERVICE: &str = "app.neiropay.kora.mac.v1";
 #[cfg(target_os = "macos")]
 const LEGACY_MAC_KEYCHAIN_ACCOUNT: &str = "operator-ed25519";
 
+/// Minimum passphrase length for newly created encrypted wallet backups and node keys.
+/// Existing backups encrypted under the legacy 8-character minimum still restore cleanly.
+pub const MIN_BACKUP_PASSPHRASE_LEN: usize = 12;
+
 /// Standard Solana derivation path compatible with Phantom, Solflare, and Solana CLI:
 /// `m/44'/501'/0'/0'`
 pub const SOLANA_DERIVATION_PATH: &[u32] = &[44, 501, 0, 0];
@@ -235,8 +239,8 @@ impl OperatorWallet {
     /// Encrypt wallet (secret key + optional mnemonic) into `.npn-wallet` JSON using Argon2id + AES-256-GCM.
     pub fn export_encrypted_backup(&self, passphrase: &str) -> Result<EncryptedWalletBackup> {
         ensure!(
-            passphrase.len() >= 8,
-            "Backup passphrase must be at least 8 characters"
+            passphrase.len() >= MIN_BACKUP_PASSPHRASE_LEN,
+            "Backup passphrase must be at least {MIN_BACKUP_PASSPHRASE_LEN} characters"
         );
         let mut salt = [0u8; 16];
         let mut nonce_bytes = [0u8; 12];
@@ -539,6 +543,10 @@ mod tests {
     #[test]
     fn encrypted_npn_wallet_backup_restore_and_wrong_passphrase() {
         let w = OperatorWallet::generate_new().unwrap();
+        assert!(
+            w.export_encrypted_backup("short12345").is_err(),
+            "new backups must reject passphrases shorter than 12 characters"
+        );
         let backup = w.export_encrypted_backup("correct horse battery staple").unwrap();
         assert_eq!(backup.version, 1);
         assert_eq!(backup.kdf, "argon2id");
