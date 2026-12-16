@@ -317,6 +317,8 @@ impl EngineHandle {
             wake: tokio::sync::Notify::new(),
             shutdown: AtomicBool::new(false),
             signal_tx,
+            sign_breaker: Default::default(),
+            listing_cache: Default::default(),
         });
 
         let mut transport = OperatorTransport::default();

@@ -6,12 +6,13 @@ allowed_programs = [
     "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
     "ComputeBudget111111111111111111111111111111",
     "AddressLookupTab1e1111111111111111111111111",
-    "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+    "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
 ]
 sponsor_only_programs = "All"
 max_signatures = 10
-max_allowed_lamports = 50000000
-max_priority_fee_lamports = 25000
+max_allowed_lamports = 3000000
+max_priority_fee_lamports = 0
 allowed_spl_paid_tokens = ["CTg3ZgYx79zrE1MteDVkmkcGniiFrK1hJ6yiabropump"]
 allowed_tokens = ["CTg3ZgYx79zrE1MteDVkmkcGniiFrK1hJ6yiabropump"]
 disallowed_accounts = []
@@ -60,7 +61,7 @@ get_version = true
 [validation.fee_payer_policy]
 
 [validation.fee_payer_policy.system]
-allow_transfer = true
+allow_transfer = false
 allow_assign = false
 allow_create_account = true
 allow_allocate = false

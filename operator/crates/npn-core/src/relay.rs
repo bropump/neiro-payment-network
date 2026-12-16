@@ -6,9 +6,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use solana_sdk::signature::{Keypair, Signer};
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex as StdMutex,
     },
     time::{Duration, Instant},
 };
@@ -25,6 +26,95 @@ pub enum RelaySignal {
     Activity(ActivityItem),
 }
 
+const SIGN_BREAKER_WINDOW: Duration = Duration::from_secs(60);
+const SIGN_BREAKER_PAUSE: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_SIGN_FAILS_PER_MIN: usize = 15;
+const LISTING_READ_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct SignBreakerState {
+    failures: VecDeque<Instant>,
+    paused_until: Option<Instant>,
+}
+
+/// Global failed-signing circuit breaker across both Direct HTTPS and NPN Relay paths.
+/// Pauses signing briefly if elevated failures indicate a fee-bleed or divergence attack,
+/// while keeping read-only methods (`getConfig`, `estimateTransactionFee`, `liveness`, etc.) online.
+pub(crate) struct SignCircuitBreaker {
+    threshold: usize,
+    state: StdMutex<SignBreakerState>,
+}
+
+impl Default for SignCircuitBreaker {
+    fn default() -> Self {
+        let threshold = std::env::var("NPN_MAX_SIGN_FAILS_PER_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.max(3))
+            .unwrap_or(DEFAULT_MAX_SIGN_FAILS_PER_MIN);
+        Self::with_threshold(threshold)
+    }
+}
+
+impl SignCircuitBreaker {
+    pub(crate) fn with_threshold(threshold: usize) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            state: StdMutex::new(SignBreakerState {
+                failures: VecDeque::new(),
+                paused_until: None,
+            }),
+        }
+    }
+
+    pub(crate) fn is_open(&self, now: Instant) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if let Some(until) = st.paused_until {
+            if now < until {
+                return true;
+            }
+            st.paused_until = None;
+        }
+        false
+    }
+
+    pub(crate) fn record_failure(&self, now: Instant) -> bool {
+        let mut st = self.state.lock().unwrap();
+        while st
+            .failures
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > SIGN_BREAKER_WINDOW)
+        {
+            st.failures.pop_front();
+        }
+        st.failures.push_back(now);
+        if st.failures.len() >= self.threshold {
+            st.paused_until = Some(now + SIGN_BREAKER_PAUSE);
+            st.failures.clear();
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ListingReadCache {
+    cached: StdMutex<Option<(Instant, Value)>>,
+}
+
+impl ListingReadCache {
+    fn get(&self, now: Instant) -> Option<Value> {
+        let guard = self.cached.lock().unwrap();
+        guard
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < LISTING_READ_CACHE_TTL)
+            .map(|(_, val)| val.clone())
+    }
+
+    fn set(&self, now: Instant, val: Value) {
+        *self.cached.lock().unwrap() = Some((now, val));
+    }
+}
+
 pub struct RelayRuntime {
     pub wallet: OperatorSigner,
     pub(crate) membership: std::sync::Weak<std::sync::Mutex<crate::engine::EngineSnapshot>>,
@@ -39,6 +129,8 @@ pub struct RelayRuntime {
     pub wake: Notify,
     pub shutdown: AtomicBool,
     pub signal_tx: mpsc::UnboundedSender<RelaySignal>,
+    pub(crate) sign_breaker: SignCircuitBreaker,
+    pub(crate) listing_cache: ListingReadCache,
 }
 
 /// Maintain the persistent WebSocket connection to `https://relay.neiropay.com/connect/n/<node>`.
@@ -258,6 +350,10 @@ pub(crate) async fn dispatch_to_kora(rt: &RelayRuntime, body: &Value) -> (Value,
         .to_string();
     let id = body.get("id").cloned().unwrap_or(Value::Null);
     if method == "npnReadListing" {
+        let now = Instant::now();
+        if let Some(account) = rt.listing_cache.get(now) {
+            return (json!({"jsonrpc":"2.0","id":id,"result":account}), None);
+        }
         let result = async {
             let rpc = &rt.registry_rpc;
             let payer = rt.wallet.pubkey();
@@ -278,7 +374,11 @@ pub(crate) async fn dispatch_to_kora(rt: &RelayRuntime, body: &Value) -> (Value,
                 "lamports":a.lamports,"data":[B64.encode(&a.data),"base64"]})))
         }.await;
         return (match result {
-            Ok(account) => json!({"jsonrpc":"2.0","id":id,"result":account}),
+            Ok(account) => {
+                let val = serde_json::to_value(&account).unwrap_or(Value::Null);
+                rt.listing_cache.set(Instant::now(), val.clone());
+                json!({"jsonrpc":"2.0","id":id,"result":val})
+            }
             Err(_) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Listing read unavailable"}}),
         },None);
     }
@@ -286,6 +386,20 @@ pub(crate) async fn dispatch_to_kora(rt: &RelayRuntime, body: &Value) -> (Value,
         "getSupportedTokens" | "liveness" | "estimateTransactionFee" |
         "signTransaction" | "signAndSendTransaction") {
         return (json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported Kora method"}}),None);
+    }
+    let is_signing = matches!(method.as_str(), "signTransaction" | "signAndSendTransaction");
+    if is_signing && rt.sign_breaker.is_open(Instant::now()) {
+        return (
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32029,
+                    "message": "Signing temporarily paused due to elevated failure rate"
+                }
+            }),
+            None,
+        );
     }
     let started = Instant::now();
 
@@ -327,6 +441,18 @@ pub(crate) async fn dispatch_to_kora(rt: &RelayRuntime, body: &Value) -> (Value,
             "error": { "code": -32000, "message": "Operator unavailable" }
         }),
     };
+
+    if is_signing {
+        if let Some(code) = reply
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_i64)
+        {
+            if code != -32029 {
+                rt.sign_breaker.record_failure(Instant::now());
+            }
+        }
+    }
 
     let event=crate::activity::client_event(body,&reply,latency_ms,&rt.wallet.pubkey());
     (reply,event)
@@ -387,11 +513,24 @@ mod tests {
                 direct_endpoint:None.into(), registry_rpc:Arc::new(solana_rpc_client::nonblocking::rpc_client::RpcClient::new_mock("fails".into())),
                 local_kora_url:String::new(), kora_api_key:String::new(), kora_http:reqwest::Client::new(),
                 connected:false.into(), wake:Notify::new(), shutdown:false.into(), signal_tx,
+                sign_breaker: Default::default(), listing_cache: Default::default(),
             });
             let mut connected=false;
             let (result,())=tokio::join!(run_session(&rt,&origin,&mut connected),verify);
             result.unwrap();
             assert!(connected);
         }
+    }
+
+    #[test]
+    fn sign_circuit_breaker_trips_on_elevated_failures_and_recovers() {
+        let breaker = SignCircuitBreaker::with_threshold(3);
+        let t0 = Instant::now();
+        assert!(!breaker.is_open(t0));
+        assert!(!breaker.record_failure(t0));
+        assert!(!breaker.record_failure(t0 + Duration::from_secs(1)));
+        assert!(breaker.record_failure(t0 + Duration::from_secs(2)));
+        assert!(breaker.is_open(t0 + Duration::from_secs(10)));
+        assert!(!breaker.is_open(t0 + SIGN_BREAKER_PAUSE + Duration::from_secs(3)));
     }
 }

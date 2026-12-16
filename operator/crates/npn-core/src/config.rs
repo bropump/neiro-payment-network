@@ -119,7 +119,7 @@ impl Default for OperatorConfig {
             sponsorship: Default::default(),
             policy_terms: None,
             pricing: PricingConfig::default(),
-            max_allowed_lamports: 50_000_000,
+            max_allowed_lamports: 3_000_000,
             rate_limit: 10,
             has_backup: false,
             direct_tpu: true,

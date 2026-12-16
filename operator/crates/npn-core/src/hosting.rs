@@ -14,7 +14,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Value};
 use solana_sdk::signer::Signer;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
@@ -165,12 +165,12 @@ impl Endpoint {
             if let Some((verified_at, current)) = *cache {
                 let age = verified_at.elapsed();
                 if current {
-                    if age < Duration::from_secs(30) {
+                    if age < Duration::from_secs(15) {
                         return Ok(true);
                     }
-                    // Stale-while-revalidate window (30s..120s): never block live user quotes/payments
+                    // Stale-while-revalidate window (15s..30s): never block live user quotes/payments
                     // on an on-chain listing re-check; refresh asynchronously in the background.
-                    if age < Duration::from_secs(120) {
+                    if age < Duration::from_secs(30) {
                         if self
                             .refreshing
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -198,10 +198,15 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const IP_BUCKET_CAPACITY: f64 = 20.0;
 const IP_BUCKET_REFILL_PER_SEC: f64 = 5.0;
 const IP_BUCKET_MAX_ENTRIES: usize = 4096;
+const IP_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const IP_FAIL_THRESHOLD: usize = 5;
+const IP_BAN_DURATION: Duration = Duration::from_secs(300);
 
 struct IpBucket {
     tokens: f64,
     last: Instant,
+    sign_failures: VecDeque<Instant>,
+    banned_until: Option<Instant>,
 }
 
 struct IpRateLimiter {
@@ -222,7 +227,10 @@ impl IpRateLimiter {
     fn allow(&self, ip: IpAddr, now: Instant) -> bool {
         let mut map = self.buckets.lock().unwrap();
         if map.len() >= IP_BUCKET_MAX_ENTRIES && !map.contains_key(&ip) {
-            map.retain(|_, b| now.saturating_duration_since(b.last) < Duration::from_secs(60));
+            map.retain(|_, b| {
+                b.banned_until.is_some_and(|u| now < u)
+                    || now.saturating_duration_since(b.last) < Duration::from_secs(60)
+            });
             if map.len() >= IP_BUCKET_MAX_ENTRIES {
                 return false;
             }
@@ -230,7 +238,15 @@ impl IpRateLimiter {
         let bucket = map.entry(ip).or_insert(IpBucket {
             tokens: self.capacity,
             last: now,
+            sign_failures: VecDeque::new(),
+            banned_until: None,
         });
+        if let Some(until) = bucket.banned_until {
+            if now < until {
+                return false;
+            }
+            bucket.banned_until = None;
+        }
         let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
         bucket.last = now;
@@ -240,6 +256,30 @@ impl IpRateLimiter {
         } else {
             false
         }
+    }
+
+    fn record_sign_failure(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut map = self.buckets.lock().unwrap();
+        let bucket = map.entry(ip).or_insert(IpBucket {
+            tokens: self.capacity,
+            last: now,
+            sign_failures: VecDeque::new(),
+            banned_until: None,
+        });
+        while bucket
+            .sign_failures
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > IP_FAIL_WINDOW)
+        {
+            bucket.sign_failures.pop_front();
+        }
+        bucket.sign_failures.push_back(now);
+        if bucket.sign_failures.len() >= IP_FAIL_THRESHOLD {
+            bucket.banned_until = Some(now + IP_BAN_DURATION);
+            bucket.sign_failures.clear();
+            return true;
+        }
+        false
     }
 }
 
@@ -265,15 +305,27 @@ fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
 }
 
 fn effective_client_ip(peer_ip: IpAddr, headers: &hyper::HeaderMap) -> IpAddr {
+    let trust_cloudflare =
+        std::env::var_os("NPN_TRUST_CLOUDFLARE").as_deref() == Some(std::ffi::OsStr::new("1"));
+    effective_client_ip_with(peer_ip, headers, trust_cloudflare)
+}
+
+fn effective_client_ip_with(
+    peer_ip: IpAddr,
+    headers: &hyper::HeaderMap,
+    trust_cloudflare: bool,
+) -> IpAddr {
     if !is_trusted_proxy_ip(peer_ip) {
         return peer_ip;
     }
-    if let Some(cf) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok())
-    {
-        return cf;
+    if trust_cloudflare {
+        if let Some(cf) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return cf;
+        }
     }
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         // Walk right-to-left skipping internal proxy hops so a spoofed left-hand header
@@ -341,7 +393,7 @@ async fn serve_with_limiter(
                             json!({"error":"Too many requests"}),
                         ));
                     }
-                    handle(req, rt).await
+                    handle(req, rt, client_ip, limiter).await
                 }
             });
             let mut http = http1::Builder::new();
@@ -377,7 +429,12 @@ fn reply(status: StatusCode, body: Value) -> Reply {
     res
 }
 
-async fn handle(req: Request<Incoming>, rt: Arc<RelayRuntime>) -> Result<Reply, Infallible> {
+async fn handle(
+    req: Request<Incoming>,
+    rt: Arc<RelayRuntime>,
+    client_ip: IpAddr,
+    limiter: Arc<IpRateLimiter>,
+) -> Result<Reply, Infallible> {
     if *req.method() == Method::GET && req.uri().path() == "/health" {
         return Ok(reply(StatusCode::OK, json!({ "ok": true })));
     }
@@ -488,9 +545,16 @@ async fn handle(req: Request<Incoming>, rt: Arc<RelayRuntime>) -> Result<Reply, 
     if let Some(item) = activity {
         let _ = rt.signal_tx.send(RelaySignal::Activity(item));
     }
-    let status = if result.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64)
-        == Some(-32029)
+    let err_code = result
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_i64);
+    if matches!(method, "signTransaction" | "signAndSendTransaction")
+        && err_code.is_some_and(|c| c != -32029)
     {
+        limiter.record_sign_failure(client_ip, Instant::now());
+    }
+    let status = if err_code == Some(-32029) {
         StatusCode::TOO_MANY_REQUESTS
     } else {
         StatusCode::OK
@@ -567,6 +631,8 @@ mod tests {
             wake: Notify::new(),
             shutdown: AtomicBool::new(false),
             signal_tx,
+            sign_breaker: Default::default(),
+            listing_cache: Default::default(),
         });
         let server = tokio::spawn(serve(listener, rt));
         let url = config.public_operator_url().unwrap();
@@ -619,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn per_ip_rate_limiter_enforces_burst_and_refills_independently_per_ip() {
+    fn per_ip_rate_limiter_enforces_burst_refills_and_failure_autoban() {
         let limiter = IpRateLimiter::new(2.0, 1.0);
         let t0 = Instant::now();
         let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
@@ -632,28 +698,49 @@ mod tests {
         // After 1 second, one token refills for ip_a.
         assert!(limiter.allow(ip_a, t0 + Duration::from_secs(1)));
         assert!(!limiter.allow(ip_a, t0 + Duration::from_secs(1)));
+
+        // 5 signing failures within 60s auto-ban ip_a for 5 minutes without affecting ip_b.
+        let t1 = t0 + Duration::from_secs(10);
+        for i in 0..IP_FAIL_THRESHOLD - 1 {
+            assert!(!limiter.record_sign_failure(ip_a, t1 + Duration::from_secs(i as u64)));
+        }
+        assert!(limiter.record_sign_failure(ip_a, t1 + Duration::from_secs(4)));
+        assert!(!limiter.allow(ip_a, t1 + Duration::from_secs(60)));
+        assert!(limiter.allow(ip_b, t1 + Duration::from_secs(60)));
+        // After the 5-minute ban expires, ip_a is allowed again.
+        assert!(limiter.allow(ip_a, t1 + IP_BAN_DURATION + Duration::from_secs(5)));
     }
 
     #[test]
-    fn effective_client_ip_extracts_real_ip_behind_private_proxy_only() {
+    fn effective_client_ip_ignores_spoofed_cf_header_unless_opted_in() {
         let mut headers = hyper::HeaderMap::new();
+        headers.insert("cf-connecting-ip", "8.8.8.8".parse().unwrap());
         headers.insert(
             "x-forwarded-for",
             "1.1.1.1, 203.0.113.42, 10.0.0.5".parse().unwrap(),
         );
-        // Behind Railway/Bunny private IPv4/CGNAT/ULA proxy -> picks rightmost public hop (anti-spoof).
+        // Behind Railway/Bunny private IPv4/CGNAT/ULA proxy -> ignores spoofed CF-Connecting-IP
+        // and picks rightmost public hop in X-Forwarded-For.
         let railway_cgnat = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9));
         let railway_ula = IpAddr::V6("fd12::1".parse().unwrap());
         assert_eq!(
-            effective_client_ip(railway_cgnat, &headers),
+            effective_client_ip_with(railway_cgnat, &headers, false),
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))
         );
         assert_eq!(
-            effective_client_ip(railway_ula, &headers),
+            effective_client_ip_with(railway_ula, &headers, false),
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))
         );
-        // Direct public peer -> ignores spoofed X-Forwarded-For completely.
+        // Only when explicitly opted into Cloudflare proxy trust is CF-Connecting-IP honored.
+        assert_eq!(
+            effective_client_ip_with(railway_cgnat, &headers, true),
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))
+        );
+        // Direct public peer -> ignores both headers completely.
         let direct_pub = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
-        assert_eq!(effective_client_ip(direct_pub, &headers), direct_pub);
+        assert_eq!(
+            effective_client_ip_with(direct_pub, &headers, true),
+            direct_pub
+        );
     }
 }

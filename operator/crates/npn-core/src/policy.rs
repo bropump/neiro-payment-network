@@ -18,10 +18,37 @@ use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 const TEMPLATE: &str = include_str!("default_kora.toml");
 const LISTING_ACCOUNT: &str = "${NPN_LISTING_ACCOUNT}";
 
-/// Core Solana programs permitted to receive the operator fee-payer account.
-/// All other programs may still run via `sponsor_only_programs = "All"` without
-/// ever receiving the fee payer in their instruction accounts (top-level or CPI).
-pub const DEFAULT_ALLOWED_PROGRAMS: [&str; 7] = [
+/// Immutable core Solana programs permitted to receive the operator fee-payer account.
+/// All other programs (Jupiter, Raydium, Meteora, Titan, NEIRO ID, etc.) still run via
+/// `sponsor_only_programs = "All"` without ever receiving the fee payer in their instruction
+/// accounts (top-level or CPI).
+pub const DEFAULT_ALLOWED_PROGRAMS: [&str; 8] = [
+    "11111111111111111111111111111111",
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+    "ComputeBudget111111111111111111111111111111",
+    "AddressLookupTab1e1111111111111111111111111",
+    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+    "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
+];
+
+/// Opt-in NEIRO OTC programs (DvP + refund signer) for operators sponsoring gasless OTC deals.
+pub const OTC_EXTRA_PROGRAMS: [&str; 2] = [
+    "dvp34bdbcEm4f4FCUjGV4mDAkDshaQR4LkK8fdcsyZq",
+    "otcf8Zvc5WQaCnzuz8kJ13Xosp1RvZMJeKKWRqiqs6J",
+];
+
+/// Opt-in launchpad creation programs (use only on a dedicated low-balance wallet).
+pub const LAUNCH_EXTRA_PROGRAMS: [&str; 4] = [
+    "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+    "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
+    "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN",
+    "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj",
+];
+
+/// Previous v0.11.0 7-program list (included upgradeable Jupiter v6 and omitted Memos).
+const LEGACY_SEVEN_PROGRAMS: [&str; 7] = [
     "11111111111111111111111111111111",
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
     "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
@@ -146,17 +173,30 @@ fn migrate_legacy_metrics(doc: &mut DocumentMut) {
     }
 }
 
-/// Migrate legacy `allowed_programs = "All"` (which disables Kora's fee-payer participation gate
-/// and exposes the sponsor wallet to arbitrary-program drains) to the safe core allowlist +
-/// `sponsor_only_programs = "All"`, and tighten the legacy 100k priority-fee cap to 25k.
+/// Migrate unsafe legacy Kora settings to hardened defaults (zero core-Kora changes):
+/// - Always replace `allowed_programs = "All"` (or the prior 7-program Jupiter default)
+///   with the 8 immutable core Solana programs + `sponsor_only_programs = "All"`.
+/// - Tighten legacy `max_priority_fee_lamports` (100k or 25k) to 0 to eliminate
+///   uncharged priority-fee bleed.
+/// - Disable `fee_payer_policy.system.allow_transfer` (ATA creation still works) and
+///   lower legacy default `max_allowed_lamports` (50M / 250M) to 3M (ATA-rent scale).
 fn migrate_legacy_security(doc: &mut DocumentMut) {
     if let Some(validation) = doc.get_mut("validation").and_then(Item::as_table_like_mut) {
         let legacy_all = validation
             .get("allowed_programs")
             .and_then(Item::as_str)
             .is_some_and(|s| s.eq_ignore_ascii_case("all"));
-        let has_sponsor_only = validation.get("sponsor_only_programs").is_some();
-        if legacy_all && !has_sponsor_only {
+        let legacy_seven = validation
+            .get("allowed_programs")
+            .and_then(Item::as_array)
+            .is_some_and(|arr| {
+                arr.len() == LEGACY_SEVEN_PROGRAMS.len()
+                    && arr
+                        .iter()
+                        .zip(LEGACY_SEVEN_PROGRAMS.iter())
+                        .all(|(v, expected)| v.as_str() == Some(*expected))
+            });
+        if legacy_all || legacy_seven {
             validation.insert(
                 "allowed_programs",
                 value(
@@ -168,12 +208,36 @@ fn migrate_legacy_security(doc: &mut DocumentMut) {
             );
             validation.insert("sponsor_only_programs", value("All"));
         }
-        if validation
-            .get("max_priority_fee_lamports")
-            .and_then(Item::as_integer)
-            == Some(100_000)
+        if matches!(
+            validation
+                .get("max_priority_fee_lamports")
+                .and_then(Item::as_integer),
+            Some(100_000 | 25_000)
+        ) {
+            validation.insert("max_priority_fee_lamports", value(0));
+        }
+        let had_legacy_transfer = validation
+            .get_mut("fee_payer_policy")
+            .and_then(Item::as_table_like_mut)
+            .and_then(|p| p.get_mut("system"))
+            .and_then(Item::as_table_like_mut)
+            .is_some_and(|sys| {
+                if sys.get("allow_transfer").and_then(Item::as_bool) == Some(true) {
+                    sys.insert("allow_transfer", value(false));
+                    true
+                } else {
+                    false
+                }
+            });
+        if (legacy_all || legacy_seven || had_legacy_transfer)
+            && matches!(
+                validation
+                    .get("max_allowed_lamports")
+                    .and_then(Item::as_integer),
+                Some(50_000_000 | 250_000_000)
+            )
         {
-            validation.insert("max_priority_fee_lamports", value(25_000));
+            validation.insert("max_allowed_lamports", value(3_000_000));
         }
     }
 }
@@ -287,6 +351,10 @@ fn parse(text: &str, record: Pubkey) -> Result<Config> {
             line.map(|n| format!(" near line {n}")).unwrap_or_default()
         )
     })?;
+    ensure!(
+        !k.validation.allowed_programs.is_all(),
+        "allowed_programs = \"All\" disables Kora's fee-payer protection; use an explicit allowlist with sponsor_only_programs = \"All\""
+    );
     ensure!(
         k.validation.allowed_spl_paid_tokens == SplTokenConfig::Allowlist(vec![NEIRO_MINT.into()]),
         "NPN requires allowed_spl_paid_tokens = [\"{NEIRO_MINT}\"]"
@@ -517,8 +585,10 @@ mod tests {
         assert!(!k.validation.allowed_programs.is_all());
         assert!(k.validation.sponsor_only_programs.is_all());
         assert_eq!(k.validation.allowed_programs.as_slice().len(), DEFAULT_ALLOWED_PROGRAMS.len());
-        assert_eq!(k.validation.max_allowed_lamports, 50_000_000);
-        assert_eq!(k.validation.max_priority_fee_lamports, Some(25_000));
+        assert_eq!(k.validation.max_allowed_lamports, 3_000_000);
+        assert_eq!(k.validation.max_priority_fee_lamports, Some(0));
+        assert!(!k.validation.fee_payer_policy.system.allow_transfer);
+        assert!(k.validation.fee_payer_policy.system.allow_create_account);
         assert_eq!(k.validation.max_price_staleness_slots, 0);
         assert!(!k.metrics.enabled);
         assert!(!k.metrics.fee_payer_balance.enabled);
@@ -555,29 +625,35 @@ mod tests {
         assert!(!k.metrics.enabled);
         assert!(!k.metrics.fee_payer_balance.enabled);
         assert_eq!(k.validation.max_price_staleness_slots, 0);
-        assert_eq!(k.validation.max_allowed_lamports, 50_000_000);
+        assert_eq!(k.validation.max_allowed_lamports, 3_000_000);
+        assert_eq!(k.validation.max_priority_fee_lamports, Some(0));
+        assert!(!k.validation.fee_payer_policy.system.allow_transfer);
         assert!(k.kora.cache.enabled);
         assert_eq!(k.kora.cache.url.as_deref(), Some("memory://"));
         assert_eq!(k.kora.cache.default_ttl, 60);
         assert_eq!(k.kora.cache.account_ttl, 60);
         assert_eq!(k.kora.cache.price_ttl, 0);
 
-        // Legacy 150-slot default and unsafe allowed_programs="All" both auto-migrate safely.
+        // Legacy 150-slot default, unsafe allowed_programs="All" (even WITH sponsor_only_programs),
+        // legacy 100k/25k priority cap, allow_transfer=true, and 50M cap all auto-migrate safely.
         let mut legacy_stale: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
         legacy_stale["validation"]["max_price_staleness_slots"] = value(150);
         legacy_stale["validation"]["allowed_programs"] = value("All");
-        legacy_stale["validation"]
-            .as_table_like_mut()
-            .unwrap()
-            .remove("sponsor_only_programs");
+        legacy_stale["validation"]["sponsor_only_programs"] = value("All");
         legacy_stale["validation"]["max_priority_fee_lamports"] = value(100_000);
+        legacy_stale["validation"]["max_allowed_lamports"] = value(50_000_000);
+        legacy_stale["validation"]["fee_payer_policy"]["system"]["allow_transfer"] = value(true);
         fs::write(&file, legacy_stale.to_string()).unwrap();
+        assert!(read(&file, record).is_err(), "parse must reject allowed_programs = All");
         ensure_file(&file, &OperatorConfig::default()).unwrap();
         let migrated = read(&file, record).unwrap();
         assert_eq!(migrated.validation.max_price_staleness_slots, 0);
         assert!(!migrated.validation.allowed_programs.is_all());
+        assert_eq!(migrated.validation.allowed_programs.as_slice().len(), DEFAULT_ALLOWED_PROGRAMS.len());
         assert!(migrated.validation.sponsor_only_programs.is_all());
-        assert_eq!(migrated.validation.max_priority_fee_lamports, Some(25_000));
+        assert_eq!(migrated.validation.max_priority_fee_lamports, Some(0));
+        assert_eq!(migrated.validation.max_allowed_lamports, 3_000_000);
+        assert!(!migrated.validation.fee_payer_policy.system.allow_transfer);
 
         // Legacy shipped default enabled BOTH metrics + fee_payer_balance; auto-migrates to disabled.
         let mut legacy_metrics: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
