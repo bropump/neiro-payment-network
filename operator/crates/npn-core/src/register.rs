@@ -1448,7 +1448,12 @@ mod tests {
             let mut resolved = VersionedTransactionResolved::from_kora_built_transaction(&tx).unwrap();
             let result = validator.validate_transaction(&kora, &mut resolved, &rpc).await;
             if denied {
-                assert!(result.unwrap_err().to_string().contains("SPL Record changes"));
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.contains("Fee payer participates in program")
+                        || err.contains("SPL Record changes"),
+                    "unexpected error: {err}"
+                );
             } else {
                 result.unwrap();
             }

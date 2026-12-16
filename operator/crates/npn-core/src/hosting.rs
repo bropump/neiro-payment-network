@@ -243,6 +243,57 @@ impl IpRateLimiter {
     }
 }
 
+fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT (Railway/Bunny/Tailscale)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_trusted_proxy_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA (Railway Metal internal IPv6)
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+fn effective_client_ip(peer_ip: IpAddr, headers: &hyper::HeaderMap) -> IpAddr {
+    if !is_trusted_proxy_ip(peer_ip) {
+        return peer_ip;
+    }
+    if let Some(cf) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return cf;
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        // Walk right-to-left skipping internal proxy hops so a spoofed left-hand header
+        // cannot forge an arbitrary IP behind Railway/Bunny/Cloudflare.
+        let mut fallback = None;
+        for part in xff.rsplit(',') {
+            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                fallback = Some(ip);
+                if !is_trusted_proxy_ip(ip) {
+                    return ip;
+                }
+            }
+        }
+        if let Some(ip) = fallback {
+            return ip;
+        }
+    }
+    peer_ip
+}
+
 async fn serve(listener: TcpListener, rt: Arc<RelayRuntime>) {
     serve_with_limiter(
         listener,
@@ -283,7 +334,8 @@ async fn serve_with_limiter(
                 let rt = rt.clone();
                 let limiter = limiter.clone();
                 async move {
-                    if !limiter.allow(peer_ip, Instant::now()) {
+                    let client_ip = effective_client_ip(peer_ip, req.headers());
+                    if !limiter.allow(client_ip, Instant::now()) {
                         return Ok(reply(
                             StatusCode::TOO_MANY_REQUESTS,
                             json!({"error":"Too many requests"}),
@@ -436,7 +488,14 @@ async fn handle(req: Request<Incoming>, rt: Arc<RelayRuntime>) -> Result<Reply, 
     if let Some(item) = activity {
         let _ = rt.signal_tx.send(RelaySignal::Activity(item));
     }
-    Ok(reply(StatusCode::OK, result))
+    let status = if result.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64)
+        == Some(-32029)
+    {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::OK
+    };
+    Ok(reply(status, result))
 }
 
 #[cfg(test)]
@@ -573,5 +632,28 @@ mod tests {
         // After 1 second, one token refills for ip_a.
         assert!(limiter.allow(ip_a, t0 + Duration::from_secs(1)));
         assert!(!limiter.allow(ip_a, t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn effective_client_ip_extracts_real_ip_behind_private_proxy_only() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "1.1.1.1, 203.0.113.42, 10.0.0.5".parse().unwrap(),
+        );
+        // Behind Railway/Bunny private IPv4/CGNAT/ULA proxy -> picks rightmost public hop (anti-spoof).
+        let railway_cgnat = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 9));
+        let railway_ula = IpAddr::V6("fd12::1".parse().unwrap());
+        assert_eq!(
+            effective_client_ip(railway_cgnat, &headers),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))
+        );
+        assert_eq!(
+            effective_client_ip(railway_ula, &headers),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))
+        );
+        // Direct public peer -> ignores spoofed X-Forwarded-For completely.
+        let direct_pub = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        assert_eq!(effective_client_ip(direct_pub, &headers), direct_pub);
     }
 }

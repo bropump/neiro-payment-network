@@ -1350,8 +1350,8 @@ pub async fn run_onboarding(req: OnboardingRequest<'_>) -> Result<OnboardingResu
                                 *active_field = 1;
                                 continue;
                             }
-                            if passphrase.len() < 4 {
-                                *error = Some("Use at least 4 characters for your passphrase.".into());
+                            if passphrase.len() < 8 {
+                                *error = Some("Use at least 8 characters for your passphrase (16+ recommended).".into());
                                 continue;
                             }
                             if passphrase.as_str() != confirm.as_str() {

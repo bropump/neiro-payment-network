@@ -300,6 +300,11 @@ pub(crate) async fn dispatch_to_kora(rt: &RelayRuntime, body: &Value) -> (Value,
 
     let latency_ms = started.elapsed().as_millis() as u64;
     let reply = match resp {
+        Ok(r) if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32029, "message": "Too many requests" }
+        }),
         Ok(r) => match r.json::<Value>().await {
             Ok(mut v) => {
                 if let Some(error) = v.get_mut("error") {

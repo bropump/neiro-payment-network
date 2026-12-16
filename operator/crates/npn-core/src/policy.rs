@@ -18,6 +18,19 @@ use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 const TEMPLATE: &str = include_str!("default_kora.toml");
 const LISTING_ACCOUNT: &str = "${NPN_LISTING_ACCOUNT}";
 
+/// Core Solana programs permitted to receive the operator fee-payer account.
+/// All other programs may still run via `sponsor_only_programs = "All"` without
+/// ever receiving the fee payer in their instruction accounts (top-level or CPI).
+pub const DEFAULT_ALLOWED_PROGRAMS: [&str; 7] = [
+    "11111111111111111111111111111111",
+    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+    "ComputeBudget111111111111111111111111111111",
+    "AddressLookupTab1e1111111111111111111111111",
+    "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+];
+
 pub use kora_lib::config::ProgramsConfig;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,7 +43,9 @@ pub struct SponsorshipPolicy {
 impl Default for SponsorshipPolicy {
     fn default() -> Self {
         Self {
-            programs: ProgramsConfig::All,
+            programs: ProgramsConfig::Allowlist(
+                DEFAULT_ALLOWED_PROGRAMS.iter().map(|s| (*s).into()).collect(),
+            ),
             mints: vec![NEIRO_MINT.into()],
             max_signatures: 10,
         }
@@ -107,6 +122,38 @@ fn migrate_legacy_staleness(doc: &mut DocumentMut) {
     }
 }
 
+/// Migrate legacy `allowed_programs = "All"` (which disables Kora's fee-payer participation gate
+/// and exposes the sponsor wallet to arbitrary-program drains) to the safe core allowlist +
+/// `sponsor_only_programs = "All"`, and tighten the legacy 100k priority-fee cap to 25k.
+fn migrate_legacy_security(doc: &mut DocumentMut) {
+    if let Some(validation) = doc.get_mut("validation").and_then(Item::as_table_like_mut) {
+        let legacy_all = validation
+            .get("allowed_programs")
+            .and_then(Item::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+        let has_sponsor_only = validation.get("sponsor_only_programs").is_some();
+        if legacy_all && !has_sponsor_only {
+            validation.insert(
+                "allowed_programs",
+                value(
+                    DEFAULT_ALLOWED_PROGRAMS
+                        .iter()
+                        .copied()
+                        .collect::<toml_edit::Array>(),
+                ),
+            );
+            validation.insert("sponsor_only_programs", value("All"));
+        }
+        if validation
+            .get("max_priority_fee_lamports")
+            .and_then(Item::as_integer)
+            == Some(100_000)
+        {
+            validation.insert("max_priority_fee_lamports", value(25_000));
+        }
+    }
+}
+
 pub fn ensure_file(path: &Path, legacy: &OperatorConfig) -> Result<()> {
     let managed_redis = std::env::var_os("NPN_MANAGED_REDIS").as_deref() == Some(std::ffi::OsStr::new("1"));
     let external_redis = std::env::var_os("KORA_REDIS_URL").is_some_and(|v| !v.is_empty());
@@ -119,10 +166,12 @@ pub fn ensure_file(path: &Path, legacy: &OperatorConfig) -> Result<()> {
                 let mut doc = updated.parse::<DocumentMut>().map_err(|_| anyhow!("Invalid kora.toml"))?;
                 managed_cache(&mut doc, managed_redis)?;
                 migrate_legacy_staleness(&mut doc);
+                migrate_legacy_security(&mut doc);
                 updated = doc.to_string();
             } else if let Ok(mut doc) = updated.parse::<DocumentMut>() {
                 migrate_legacy_cache(&mut doc);
                 migrate_legacy_staleness(&mut doc);
+                migrate_legacy_security(&mut doc);
                 updated = doc.to_string();
             }
             if updated != existing {
@@ -439,11 +488,11 @@ mod tests {
         };
         ensure_file(&file, &legacy).unwrap();
         let k = read(&file, record).unwrap();
-        assert!(k
-            .validation
-            .allowed_programs
-            .contains(&Pubkey::new_unique().to_string()));
+        assert!(!k.validation.allowed_programs.is_all());
+        assert!(k.validation.sponsor_only_programs.is_all());
+        assert_eq!(k.validation.allowed_programs.as_slice().len(), DEFAULT_ALLOWED_PROGRAMS.len());
         assert_eq!(k.validation.max_allowed_lamports, 50_000_000);
+        assert_eq!(k.validation.max_priority_fee_lamports, Some(25_000));
         assert_eq!(k.validation.max_price_staleness_slots, 0);
         assert!(!k.metrics.enabled);
         assert!(!k.metrics.fee_payer_balance.enabled);
@@ -487,12 +536,22 @@ mod tests {
         assert_eq!(k.kora.cache.account_ttl, 60);
         assert_eq!(k.kora.cache.price_ttl, 0);
 
-        // Legacy 150-slot default migrates to 0 so quiet tokens like NEIRO are never rejected.
+        // Legacy 150-slot default and unsafe allowed_programs="All" both auto-migrate safely.
         let mut legacy_stale: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();
         legacy_stale["validation"]["max_price_staleness_slots"] = value(150);
+        legacy_stale["validation"]["allowed_programs"] = value("All");
+        legacy_stale["validation"]
+            .as_table_like_mut()
+            .unwrap()
+            .remove("sponsor_only_programs");
+        legacy_stale["validation"]["max_priority_fee_lamports"] = value(100_000);
         fs::write(&file, legacy_stale.to_string()).unwrap();
         ensure_file(&file, &OperatorConfig::default()).unwrap();
-        assert_eq!(read(&file, record).unwrap().validation.max_price_staleness_slots, 0);
+        let migrated = read(&file, record).unwrap();
+        assert_eq!(migrated.validation.max_price_staleness_slots, 0);
+        assert!(!migrated.validation.allowed_programs.is_all());
+        assert!(migrated.validation.sponsor_only_programs.is_all());
+        assert_eq!(migrated.validation.max_priority_fee_lamports, Some(25_000));
 
         // Explicit operator opt-in is preserved on subsequent runs.
         let mut doc: DocumentMut = fs::read_to_string(&file).unwrap().parse().unwrap();

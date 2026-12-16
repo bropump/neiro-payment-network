@@ -212,7 +212,10 @@ mod tests {
     use super::*;
     #[test]
     fn program_modes_round_trip_and_invalid_pastes_are_atomic() {
-        let current = SponsorshipPolicy::default();
+        let current = SponsorshipPolicy {
+            programs: ProgramsConfig::All,
+            ..Default::default()
+        };
         let other = Pubkey::new_unique().to_string();
         let mut dialog = Dialog::programs(&current);
         assert!(dialog.all);
@@ -231,7 +234,10 @@ mod tests {
 
     #[test]
     fn removing_every_optional_mint_keeps_neiro() {
-        let current = SponsorshipPolicy::default();
+        let current = SponsorshipPolicy {
+            programs: ProgramsConfig::All,
+            ..Default::default()
+        };
         let other = Pubkey::new_unique().to_string();
         let mut dialog = Dialog::mints(&current);
         dialog.paste(&format!("{NEIRO_MINT}, {other}, {other}"));
