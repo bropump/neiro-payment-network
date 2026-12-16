@@ -383,46 +383,19 @@ struct ComputeBudgetRequest {
     default_compute_unit_limit: u32,
 }
 
-static BASE_FEE_PER_SIG_CACHE: std::sync::OnceLock<
-    std::sync::RwLock<Option<(std::time::Instant, u64)>>,
-> = std::sync::OnceLock::new();
-const BASE_FEE_PER_SIG_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-
 impl TransactionFeeUtil {
     pub async fn get_estimate_fee(
         rpc_client: &RpcClient,
         message: &VersionedMessage,
     ) -> Result<u64, KoraError> {
-        let num_sigs = message.header().num_required_signatures as u64;
-        let cache_enabled = crate::state::get_config()
-            .ok()
-            .is_some_and(|c| c.kora.cache.enabled);
-        let cacheable = cache_enabled && num_sigs > 0 && !matches!(message, VersionedMessage::V1(_));
-        if cacheable {
-            let lock = BASE_FEE_PER_SIG_CACHE.get_or_init(|| std::sync::RwLock::new(None));
-            if let Ok(guard) = lock.read() {
-                if let Some((cached_at, per_sig)) = *guard {
-                    if cached_at.elapsed() < BASE_FEE_PER_SIG_TTL {
-                        return Ok(per_sig.saturating_mul(num_sigs));
-                    }
-                }
-            }
-        }
-        let fee = match message {
+        match message {
             VersionedMessage::Legacy(message) => rpc_client.get_fee_for_message(message).await,
             VersionedMessage::V0(message) => rpc_client.get_fee_for_message(message).await,
             VersionedMessage::V1(message) => {
                 rpc_client.get_fee_for_message(&V1FeeMessage(message)).await
             }
         }
-        .map_err(|e| KoraError::RpcError(sanitize_error!(e)))?;
-        if cacheable && fee > 0 && fee % num_sigs == 0 {
-            let lock = BASE_FEE_PER_SIG_CACHE.get_or_init(|| std::sync::RwLock::new(None));
-            if let Ok(mut guard) = lock.write() {
-                *guard = Some((std::time::Instant::now(), fee / num_sigs));
-            }
-        }
-        Ok(fee)
+        .map_err(|e| KoraError::RpcError(sanitize_error!(e)))
     }
 
     /// Get fee estimate for a resolved transaction, handling V0 transactions with lookup tables

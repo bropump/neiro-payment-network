@@ -74,10 +74,9 @@ pub async fn estimate_transaction_fee(
         config.validation.price.model,
         PriceModel::Margin { .. } | PriceModel::Fixed { strict: true, .. }
     );
-    // Run `simulateTransaction` (inner instructions), `getFeeForMessage`, and SPL token account
-    // resolution in ONE parallel burst!
-    let (resolved_res, prefetched_base_fee, prefetched_token_accounts) = if needs_base_fee {
-        let (r, f, accts) = tokio::join!(
+    // Run `simulateTransaction` (inner instructions) and `getFeeForMessage` concurrently!
+    let (resolved_res, prefetched_base_fee) = if needs_base_fee {
+        let (r, f) = tokio::join!(
             VersionedTransactionResolved::from_transaction(
                 &transaction,
                 config,
@@ -86,36 +85,22 @@ pub async fn estimate_transaction_fee(
                 None,
             ),
             TransactionFeeUtil::get_estimate_fee(rpc_client, &transaction.message),
-            crate::token::token::TokenUtil::prefetch_static_spl_token_accounts(
-                config,
-                &transaction,
-                rpc_client,
-                true,
-            ),
         );
-        (r, Some(f?), accts)
+        (r, Some(f?))
     } else {
-        let (r, accts) = tokio::join!(
+        (
             VersionedTransactionResolved::from_transaction(
                 &transaction,
                 config,
                 rpc_client,
                 sig_verify,
                 None,
-            ),
-            crate::token::token::TokenUtil::prefetch_static_spl_token_accounts(
-                config,
-                &transaction,
-                rpc_client,
-                true,
-            ),
-        );
-        (r, None, accts)
+            )
+            .await,
+            None,
+        )
     };
     let mut resolved_transaction = resolved_res?;
-    for (key, info) in prefetched_token_accounts {
-        resolved_transaction.cache_token_account(key, info);
-    }
 
     let fee_calculation = FeeConfigUtil::estimate_kora_fee_with_base_fee(
         &mut resolved_transaction,

@@ -9,7 +9,7 @@ Keep a five-step result checklist with evidence as you work. Reading these instr
 
 ## Operator setup
 
-Keep official Kora, its SDK and our runner unchanged. Do not build another installer, router or SDK to complete setup.
+**STRICT RULE — DO NOT MODIFY CORE KORA (`operator/vendor/kora`).** Keep official Kora, its SDK, and our runner unchanged. Never edit, patch, or fork files under `operator/vendor/kora`; all NPN operator features, hosting, TUI, and policy/security hardening belong strictly in `operator/crates/npn-core`, `operator/crates/npn-cli`, and `kora.toml` configuration. Do not build another installer, router or SDK to complete setup.
 
 ## Before starting
 

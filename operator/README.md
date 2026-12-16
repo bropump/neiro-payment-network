@@ -2,6 +2,10 @@
 
 Cross-platform Solana mainnet Kora operator for the Neiro Payment Network — a single lightweight binary for **macOS, Linux, and Windows** with an interactive `ratatui` terminal UI and headless daemon mode.
 
+## Core Kora policy
+
+**We do not modify core Kora (`vendor/kora`).** The vendored Kora crate is kept strictly unmodified. All NPN-specific functionality, hosting, relay/TPU delivery, TUI, and security/policy hardening live exclusively in `crates/npn-core`, `crates/npn-cli`, and `kora.toml`.
+
 ## Start locally
 
 **Docker on ARM64** — Start Docker, extract the NPN Docker package, and open **Start.command** on a Mac or run `./Start.command` on Linux. It loads the bundled image and starts Redis automatically. The launcher uses a dedicated persistent volume. Existing deployments with their own volumes should [upgrade in place](docker/redis/README.md).

@@ -16,7 +16,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
-pub(crate) const OPERATOR_PRICE_TTL: Duration = Duration::from_secs(15);
+pub(crate) const OPERATOR_PRICE_TTL: Duration = Duration::from_secs(5);
 const NEIRO_MINT: &str = "CTg3ZgYx79zrE1MteDVkmkcGniiFrK1hJ6yiabropump";
 
 pub(crate) fn operator_price_mints(mints: &[String]) -> bool {

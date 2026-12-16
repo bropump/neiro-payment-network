@@ -103,6 +103,8 @@ Tell me exactly what is still incomplete.
 
 The consolidated Rust operator workspace lives in [`operator/`](operator/) (v0.11.0) and supports local wallets, Privy, and Google Cloud KMS signing, default NPN relay (`relay.neiropay.com`), custom HTTPS relays, and direct PublicServer HTTPS hosting. It ships with a built-in bounded in-process `memory://` TTL cache (no embedded Redis required; external Redis remains opt-in via `KORA_REDIS_URL`).
 
+**We do not modify core Kora.** The bundled Kora library under `operator/vendor/kora` is kept unmodified — all NPN operator functionality, hosting, TUI, and policy configuration live strictly in `operator/crates/npn-core`, `operator/crates/npn-cli`, and `kora.toml`.
+
 ```bash
 # Build locally from source
 cd operator && cargo build --release --locked -p npn-cli
